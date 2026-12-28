@@ -652,6 +652,18 @@ impl App {
                 }
                 return true;
             }
+            Change::Set(Key::StartAtLogin, value, _) => {
+                let success = menubar::set_login(value >= 0.5);
+                if let Some(win) = self.win.as_mut() {
+                    win.sync_settings(&self.dock.cfg);
+                }
+                if !success {
+                    let owner = self.win.as_ref().map_or(self.dock.hwnd, |w| w.hwnd);
+                    let msg = shell::wide(i18n::t("Could not change the Windows startup setting."));
+                    unsafe { MessageBoxW(owner, windows::core::PCWSTR(msg.as_ptr()), w!("MacDock"), MB_OK | MB_ICONWARNING); }
+                }
+                return true;
+            }
             Change::Set(k, v, d) => {
                 if k==Key::Stage && v>=0.5 && self.dock.cfg.quick.trigger!=0 {
                     dock::quick::stage_blocked(self.dock.hwnd);

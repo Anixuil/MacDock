@@ -39,6 +39,7 @@ pub enum Key {
     ThisScreen,
     PerWindow,
     UpdateCheck,
+    StartAtLogin,
     WindowsLogo, GlassStyle, Transmission, Blur, Refraction, Highlight, Glow,
     RightDesktop,RightOverview,RightSnip,RightLock,
     DockStatus,
@@ -269,6 +270,7 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
         Key::ThisScreen => Some(&mut c.switcher_this_screen),
         Key::PerWindow => Some(&mut c.switcher_per_window),
         Key::AltBacktick => Some(&mut c.alt_backtick),
+        Key::StartAtLogin => Some(&mut c.start_at_login),
         Key::UpdateCheck => Some(&mut c.update_check),
         Key::RightDesktop=>Some(&mut c.right_actions[0]),
         Key::RightOverview=>Some(&mut c.right_actions[1]),
@@ -332,6 +334,8 @@ pub fn defaults_differing(c: &Config) -> Vec<(Key, f64)> {
         for (_,rows) in pane_groups(pane,&all){
             for row in rows{
                 match row{
+                    // Reset only application preferences, leaving Windows startup unchanged.
+                    Row::Switch(Key::StartAtLogin, _) => continue,
                     Row::Slider(k,..)|Row::Switch(k,_)|Row::Choice(k,..)|Row::Dropdown(k)=>keys.push(k),
                     _=>{}
                 }
@@ -494,6 +498,7 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
                 Row::Dropdown(Language),
                 Row::Dropdown(AnimationFps),
                 S(AdaptiveEffects,"Adaptive effects"),
+                S(StartAtLogin,"Start at login"),
                 S(UpdateCheck,"Automatically check GitHub for updates"),
             ]));
             v.push(("Search",vec![Row::Choice(WinSpotlight,"Windows key",&["Start menu","Apps window","Spotlight","Full-screen Launchpad"]),S(SpotlightHotkey,"Alt+Space opens Spotlight")]));
@@ -543,7 +548,9 @@ pub struct Settings {
 
 impl Settings {
     pub fn new(cfg: &Config) -> Settings {
-        Self::with_login(cfg, claude_login_present())
+        let mut panel = Self::with_login(cfg, claude_login_present());
+        panel.cfg.start_at_login = crate::menubar::at_login();
+        panel
     }
 
     fn with_login(cfg: &Config, claude_login: bool) -> Settings {
@@ -635,7 +642,7 @@ impl Settings {
             ui.text(x + 6.0, y, t(title), 12.5, 600, (207,220,242,211), w-12.);
             y + 22.0
         };
-        let switch_h=if self.pane<=1 {28.}else{SWITCH_H};
+        let switch_h = if self.pane <= 1 || self.pane == GENERAL { 28. } else { SWITCH_H };
         let slider_h=if self.pane==0 {32.}else{SLIDER_H};
         let h: f32 = rows
             .iter()
@@ -891,6 +898,7 @@ fn value_of(c: &Config, k: Key) -> f64 {
         Key::ThisScreen => b(c.switcher_this_screen),
         Key::PerWindow => b(c.switcher_per_window),
         Key::AltBacktick => b(c.alt_backtick),
+        Key::StartAtLogin => b(c.start_at_login),
         Key::UpdateCheck => b(c.update_check),
         Key::RightDesktop=>b(c.right_actions[0]),
         Key::RightOverview=>b(c.right_actions[1]),
@@ -916,7 +924,7 @@ fn note_h(ui: &Ui, s: &str, w: f32) -> f32 {
     lines.len() as f32 * ui.line_h(11.5, 400) + 16.0
 }
 
-const ALL: [Key; 66] = [Key::DockStatus,
+const ALL: [Key; 67] = [Key::DockStatus,
     Key::RightDesktop,Key::RightOverview,Key::RightSnip,Key::RightLock,
     Key::WindowsLogo,Key::GlassStyle,Key::Transmission,Key::Blur,Key::Refraction,Key::Highlight,Key::Glow,
     Key::StageSidebar,
@@ -927,7 +935,7 @@ const ALL: [Key; 66] = [Key::DockStatus,
     Key::Language, Key::InterfaceFont, Key::LaunchpadStyle, Key::Seasonal, Key::Snow, Key::LiveGlass, Key::LaunchBounce,
     Key::DockTint, Key::DockTintColor, Key::DockTintStrength, Key::DockGap, Key::DockPosition, Key::MenuBarSolid,
     Key::DockHidden, Key::WindowPreview, Key::WindowDots, Key::ClickCycles, Key::MenuBarFullscreen, Key::UpdateCheck, Key::HideMaximized,
-    Key::AnimationFps, Key::AdaptiveEffects, Key::IslandOnly,
+    Key::AnimationFps, Key::AdaptiveEffects, Key::IslandOnly, Key::StartAtLogin,
 ];
 
 fn id_of(k: Key) -> u32 {
@@ -1112,6 +1120,7 @@ impl Content for Settings {
     }
     fn sync_settings(&mut self,c:&Config){
         self.cfg=c.clone();
+        self.cfg.start_at_login = crate::menubar::at_login();
     }
     fn width(&self) -> f32 {
         W
@@ -1213,7 +1222,8 @@ impl Content for Settings {
                 y+=50.;
                 if !self.advanced{continue;}
             }
-            y = self.group(ui, x, y, pw, title, &rows) + if self.pane<=1 {10.}else{18.};
+            let gap = if self.pane <= 1 || self.pane == GENERAL { 10. } else { 18. };
+            y = self.group(ui, x, y, pw, title, &rows) + gap;
             if !island_only && matches!(rows.first(),Some(Row::Switch(Key::Widgets,_))) && self.cfg.desktop_widgets && self.started[1] {
                 action(ui,ID_WIDGETS,x,y-10.,pw,'\u{E70F}',"Edit Widgets…",false);
                 y+=48.;
@@ -1615,7 +1625,7 @@ mod tests {
         let mut c=Config::default();
         c.stage_manager=true; c.menu_bar=true; c.ai_usage=true; c.app_switcher=true;
         let mut seen=Vec::new();
-        for (page,count) in [13,10,3,7,0,4].into_iter().enumerate(){
+        for (page,count) in [13,10,3,8,0,4].into_iter().enumerate(){
             let before=seen.len();
             for (_,rows) in pane_groups(page,&c){
                 for row in rows{
@@ -1633,7 +1643,7 @@ mod tests {
             }
             assert_eq!(seen.len()-before,count);
         }
-        assert_eq!(seen.len(),37); // Win is now a segmented choice.
+        assert_eq!(seen.len(),38); // Win is now a segmented choice.
         for key in [Key::Stage,Key::MenuBar,Key::AiUsage,Key::Switcher]{
             apply(&mut c,key,0.);
         }

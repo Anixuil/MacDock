@@ -30,8 +30,9 @@ FIRST RUN
 3. The dock appears at the bottom and the menu bar at the top. While running,
    the Windows taskbar is hidden by default. Settings are stored locally, so
    icons and widgets will reflect your own PC.
-4. Try it out first. To launch at sign-in, open the top-left system menu and
-   check "Open Dock at Login".
+4. To start MacDock when the current user signs in to Windows, turn on
+   Settings → General → Start at login. It’s off by default. You can also
+   toggle "Open Dock at Login" in the top-left system menu.
 
 SOFTWARE UPDATES
 Go to Settings → General → Check for updates. Optional automatic checks are off by default. When enabled, MacDock checks GitHub for a stable release about a minute after startup and every six hours. Select View update to read the notes, then choose Download. After the SHA-256 check, select Install and restart.

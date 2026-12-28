@@ -623,22 +623,30 @@ fn startup_disabled() -> bool {
         let mut buf = [0u8; 16];
         let mut len = buf.len() as u32;
         RegGetValueW(HKEY_CURRENT_USER, STARTUP_APPROVED, w!("MacDock"), RRF_RT_REG_BINARY, None, Some(buf.as_mut_ptr() as *mut _), Some(&mut len)).is_ok()
-            && len > 0
-            && buf[0] & 1 == 1
+            && disabled_marker(&buf[..len as usize])
     }
 }
 
-fn at_login() -> bool {
-    run_value().is_some() && !startup_disabled()
+fn disabled_marker(data: &[u8]) -> bool {
+    data.first().is_some_and(|flag| flag & 1 == 1)
 }
 
-fn set_run_value(k: HKEY) {
-    if let Ok(exe) = std::env::current_exe() {
-        let v = shell::wide(&format!("\"{}\"", exe.display()));
-        unsafe {
-            let bytes = std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2);
-            let _ = RegSetValueExW(k, w!("MacDock"), 0, REG_SZ, Some(bytes));
-        }
+pub(crate) fn at_login() -> bool {
+    run_value().is_some_and(|cmd| !cmd.trim().trim_matches('"').is_empty()) && !startup_disabled()
+}
+
+fn login_command(exe: &std::path::Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let quote = b'"' as u16;
+    std::iter::once(quote).chain(exe.as_os_str().encode_wide()).chain([quote, 0]).collect()
+}
+
+fn set_run_value(k: HKEY) -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let v = login_command(&exe);
+    unsafe {
+        let bytes = std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2);
+        RegSetValueExW(k, w!("MacDock"), 0, REG_SZ, Some(bytes)).is_ok()
     }
 }
 
@@ -653,19 +661,51 @@ fn clear_startup_disabled() {
     }
 }
 
-fn toggle_login() {
+pub(crate) fn set_login(enabled: bool) -> bool {
+    use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
     unsafe {
         let mut k = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, KEY_SET_VALUE | KEY_QUERY_VALUE, &mut k).is_err() {
-            return;
-        }
-        if at_login() {
-            let _ = RegDeleteValueW(k, w!("MacDock"));
+        let opened = if enabled {
+            RegCreateKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, windows::core::PCWSTR::null(),
+                REG_OPTION_NON_VOLATILE, KEY_SET_VALUE, None, &mut k, None)
         } else {
-            set_run_value(k);
-            clear_startup_disabled();
+            RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, KEY_SET_VALUE, &mut k)
+        };
+        if opened.is_err() {
+            return !enabled && opened == ERROR_FILE_NOT_FOUND;
         }
+        let success = if enabled {
+            set_run_value(k)
+        } else {
+            let deleted = RegDeleteValueW(k, w!("MacDock"));
+            deleted.is_ok() || deleted == ERROR_FILE_NOT_FOUND
+        };
         let _ = RegCloseKey(k);
+        if !success { return false; }
+    }
+    if enabled && startup_disabled() {
+        clear_startup_disabled();
+    }
+    at_login() == enabled
+}
+
+#[cfg(test)]
+mod login_tests {
+    use super::*;
+
+    #[test]
+    fn login_command_quotes_unicode_paths_and_terminates_once() {
+        let exe = std::path::Path::new(r"C:\应用 程序\macdock.exe");
+        assert_eq!(String::from_utf16(&login_command(exe)).unwrap(), "\"C:\\应用 程序\\macdock.exe\"\0");
+    }
+
+    #[test]
+    fn startup_approval_honors_task_manager_disable_flags() {
+        assert!(!disabled_marker(&[]));
+        assert!(!disabled_marker(&[2, 0, 0, 0]));
+        assert!(disabled_marker(&[3, 0, 0, 0]));
+        assert!(!disabled_marker(&[6]));
+        assert!(disabled_marker(&[7]));
     }
 }
 
@@ -2007,7 +2047,7 @@ impl MenuBar {
                 let _ = LockWorkStation();
             },
             Do::AutoHide => return Some(BarAct::ToggleAutoHide),
-            Do::Login => toggle_login(),
+            Do::Login => push(Ev::Settings(crate::fly_settings::Change::Set(crate::fly_settings::Key::StartAtLogin, if at_login() { 0. } else { 1. }, true))),
             Do::Widgets => push(Ev::Settings(crate::fly_settings::Change::EditWidgets(usize::MAX))),
             Do::Effect(n) => push(Ev::Settings(crate::fly_settings::Change::Set(crate::fly_settings::Key::Snow,n as f64,true))),
             Do::Settings => return Some(BarAct::OpenSettings),

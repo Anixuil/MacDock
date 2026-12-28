@@ -257,7 +257,7 @@ impl Settings {
             }
         }
         if id == field { self.confirm_reset = false; }
-        self.animation.focus = (id == field || id == id_of(Key::AdaptiveEffects)).then_some(id);
+        self.animation.focus = (id == field || id == id_of(Key::AdaptiveEffects) || id == id_of(Key::StartAtLogin)).then_some(id);
         false
     }
 
@@ -272,7 +272,7 @@ impl Settings {
             for pane in 0..PANES.len() {
                 order.push(ID_PANE + pane as u32);
                 if pane == GENERAL && self.pane == GENERAL {
-                    order.extend([field, id_of(Key::AdaptiveEffects)]);
+                    order.extend([field, id_of(Key::AdaptiveEffects), id_of(Key::StartAtLogin)]);
                 }
             }
         }
@@ -313,7 +313,7 @@ impl Settings {
             };
             self.animation.focus = Some(ID_PANE + next);
             return self.click(ID_PANE + next, 0.);
-        } else if id == id_of(Key::AdaptiveEffects) && matches!(key, VK_RETURN | VK_SPACE) {
+        } else if (id == id_of(Key::AdaptiveEffects) || id == id_of(Key::StartAtLogin)) && matches!(key, VK_RETURN | VK_SPACE) {
             return self.click(id, 0.);
         } else if id == id_of(Key::AnimationFps) && matches!(key, VK_RETURN | VK_SPACE | VK_UP | VK_DOWN) {
             return self.click_at(id, 0., HWND(self.animation.owner as _), self.animation.anchor);
@@ -456,6 +456,21 @@ mod tests {
     }
 
     #[test]
+    fn start_at_login_keyboard_toggle_preserves_windows_choice_on_reset() {
+        let mut s = Settings::with_login(&Config::default(), false);
+        s.pane = GENERAL;
+        s.animation.focus = Some(id_of(Key::AdaptiveEffects));
+        s.move_focus(false);
+        assert_eq!(s.focus_spot(), Some(id_of(Key::StartAtLogin)));
+        for (key, expected) in [(VK_SPACE, 1.), (VK_RETURN, 0.)] {
+            s.key(key.0 as u32);
+            assert!(matches!(next_event(), Some(Ev::Settings(Change::Set(Key::StartAtLogin, n, true))) if n == expected));
+            assert_eq!(s.value(Key::StartAtLogin), expected);
+            assert!(!defaults_differing(&s.cfg).iter().any(|(k, _)| *k == Key::StartAtLogin));
+        }
+    }
+
+    #[test]
     fn general_page_keeps_buttons_visible_while_editing() {
         let mut cfg = Config::default();
         cfg.app_switcher = true;
@@ -471,7 +486,7 @@ mod tests {
             let (_, spots) = crate::flyout::pointer_preview(&mut s, dpi, None, None);
             s.placed(&spots, (-1920, 12), dpi);
             let field = id_of(Key::AnimationFps);
-            for id in [field, id_of(Key::AdaptiveEffects), ID_CHECK, ID_RESTART, ID_RESET_ALL] {
+            for id in [field, id_of(Key::AdaptiveEffects), id_of(Key::StartAtLogin), ID_CHECK, ID_RESTART, ID_RESET_ALL] {
                 assert_eq!(spots.iter().filter(|spot| spot.id == id).count(), 1);
             }
             assert_eq!(spots.iter().any(|spot| spot.id == SAVE), editing);

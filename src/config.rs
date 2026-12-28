@@ -43,6 +43,8 @@ pub struct Config {
     pub show_recents: bool,
     /// Ask GitHub for a newer MacDock release at start and every 6 hours (nothing installs without a click).
     pub update_check: bool,
+    /// Settings panel snapshot only. Windows owns this value, so it stays out of the config file.
+    pub start_at_login: bool,
     /// Hovering an app with two or more windows fans their snapshots out above its icon.
     pub window_fan: bool,
     /// A tap of the Windows key opens Spotlight instead of Start.
@@ -390,6 +392,7 @@ impl Default for Config {
             recent: Vec::new(),
             show_recents: true,
             update_check: false,
+            start_at_login: false,
             window_fan: true,
             win_spotlight: false,
             win_launchpad:false,win_fullscreen:false,
