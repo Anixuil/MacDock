@@ -762,17 +762,22 @@ impl Snow {
 
     fn frame(&mut self) {
         if !self.running{return;}
+        let mut base_ms = FRAME_MS;
         if self.born.elapsed().as_secs()>5 {
             use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo,LASTINPUTINFO};
             let mut info=LASTINPUTINFO{cbSize:std::mem::size_of::<LASTINPUTINFO>() as u32,..Default::default()};
             unsafe{
                 if GetLastInputInfo(&mut info).as_bool(){
-                    let ms=interval(windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(info.dwTime));
-                    if PERIOD.with(|p|p.get())!=ms {stop_clock(self.hwnd);start_clock(self.hwnd,ms);}
+                    base_ms=interval(windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(info.dwTime));
                 }
             }
         }
-        let dt = self.last.elapsed().as_secs_f32().min(0.085);
+        // 仅用户明确限帧或开启智能调节并持续超时才额外放慢装饰采样，运动速度按真实时间计算。
+        if crate::frame_pacing::decorations_reduced() { base_ms = base_ms.max(32); }
+        let ms = crate::frame_pacing::decoration_period(base_ms);
+        let previous = PERIOD.with(|p| p.get());
+        if previous != ms { stop_clock(self.hwnd); start_clock(self.hwnd, ms); }
+        let dt = self.last.elapsed().as_secs_f32().min(0.085_f32.max(previous as f32 * 0.0015));
         let rain = MODE.load(Ordering::Relaxed) == 1;
         self.last = Instant::now();
         let t = self.born.elapsed().as_secs_f32();
@@ -854,7 +859,7 @@ impl Snow {
                     self.layout();
                 }
                 self.last = Instant::now();
-                start_clock(self.hwnd,FRAME_MS);
+                start_clock(self.hwnd,crate::frame_pacing::decoration_period(FRAME_MS));
                 self.frame();
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
                 // above the menu bar, which is topmost too

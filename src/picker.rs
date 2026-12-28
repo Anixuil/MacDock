@@ -21,7 +21,7 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::fan::Request;
+use crate::fan::{Request, Target};
 use crate::gfx::{self, Font, Surface};
 
 /// Posted to the dock when the picker closed a window: look at the app's windows again now.
@@ -127,7 +127,7 @@ pub fn open_for(key: &str) -> bool {
 }
 
 struct Cell {
-    hwnd: isize,
+    target: Target,
     title: String,
     /// the title cut to the cell's width and rasterized (for the width it was last laid out at)
     text: Option<(u32, Pixmap)>,
@@ -176,6 +176,7 @@ struct Picker {
     closing: bool,
     motion: bool,
     hover: Option<Hit>,
+    pressed: Option<(Target, bool)>, // original window and whether the press meant close
     off_since: Option<Instant>,
     last: Instant,
     checked: Instant,
@@ -354,6 +355,7 @@ impl Picker {
         let was_up = !self.cells.is_empty();
         self.drop_thumbs();
         self.cells.clear();
+        self.pressed = None;
         if was_up {
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -362,7 +364,7 @@ impl Picker {
         }
         let s = r.scale.max(0.5);
         (self.s, self.motion, self.dock, self.anchor, self.monitor, self.icon, self.side) = (s, r.motion, r.dock, r.anchor, r.monitor, r.icon, r.side);
-        let wins: Vec<(isize, String)> = r.wins.into_iter().filter(|(h, _)| unsafe { IsWindow(hwnd_of(*h)) }.as_bool()).collect();
+        let wins: Vec<_> = r.wins.into_iter().filter(|(target, _)| target.live()).collect();
         if wins.is_empty() {
             self.finish();
             return;
@@ -376,12 +378,16 @@ impl Picker {
         self.cells = wins
             .into_iter()
             .take(n)
-            .map(|(hwnd, title)| Cell { hwnd, title, text: None, thumb: None, src: (0, 0), still: None, closing: None })
+            .map(|(target, title)| Cell { target, title, text: None, thumb: None, src: (0, 0), still: None, closing: None })
             .collect();
         for i in 0..self.cells.len() {
             self.picture(i);
         }
         self.glass = build_glass(self.under.as_ref(), size, s, lay.panel);
+        if !self.cells.iter().any(|c| c.target.live()) {
+            self.finish();
+            return;
+        }
         self.surface = Surface::new(size.0, size.1);
         self.open = if self.motion { 0.0 } else { 1.0 };
         (self.closing, self.hover, self.off_since, self.drawn) = (false, None, None, false);
@@ -399,7 +405,7 @@ impl Picker {
     /// Give cell i its picture: DWM's live one while the window is on screen, else the snapshot the genie saved
     /// when it was minimized (DWM has only the minimized window's title-bar stub to show for it).
     fn picture(&mut self, i: usize) {
-        let h = hwnd_of(self.cells[i].hwnd);
+        let h = hwnd_of(self.cells[i].target.hwnd);
         let (_, _, bw, bh) = self.lay.thumb;
         let c = &mut self.cells[i];
         if let Some(t) = c.thumb.take() {
@@ -409,6 +415,7 @@ impl Picker {
         }
         c.still = None;
         self.thumbs_at = None;
+        if !c.target.live() { return; }
         if unsafe { IsIconic(h) }.as_bool() {
             c.still = crate::genie::window_picture(h).and_then(|p| still_for(p, bw as u32, bh as u32, 5.0 * self.s));
             return;
@@ -468,10 +475,12 @@ impl Picker {
     }
 
     fn close(&mut self) {
-        if self.cells.is_empty() {
+        self.pressed = None;
+        if self.cells.first().is_none_or(|cell| !cell.target.current()) {
             self.finish();
             return;
         }
+        if !self.closing { self.last = Instant::now(); }
         self.closing = true;
         self.hover = None;
         if !self.motion {
@@ -521,12 +530,16 @@ impl Picker {
     /// Look at the windows again: one that is gone leaves the row (the dock is told, the panel closes up), one
     /// that was minimized or restored changes its picture, a title that changed is drawn again.
     fn check_windows(&mut self) {
+        if self.cells.first().is_some_and(|cell| !cell.target.current()) {
+            self.finish();
+            return;
+        }
         let before = self.cells.len();
         let mut changed = false;
         let mut i = 0;
         while i < self.cells.len() {
-            let h = hwnd_of(self.cells[i].hwnd);
-            if !unsafe { IsWindow(h).as_bool() && IsWindowVisible(h).as_bool() } {
+            let h = hwnd_of(self.cells[i].target.hwnd);
+            if !self.cells[i].target.live() {
                 if let Some(t) = self.cells.remove(i).thumb {
                     unsafe {
                         let _ = DwmUnregisterThumbnail(t);
@@ -579,7 +592,7 @@ impl Picker {
         let fits = panel.0 >= 0.0 && panel.1 >= 0.0 && panel.0 + panel.2 <= self.size.0 as f32 && panel.1 + panel.3 <= self.size.1 as f32;
         if !fits || lay.cell_w != self.lay.cell_w {
             // cells that had been shrunk to fit grow back: a new window, with the screen behind it read again
-            let wins: Vec<(isize, String)> = self.cells.iter().map(|c| (c.hwnd, c.title.clone())).collect();
+            let wins = self.cells.iter().map(|c| (c.target, c.title.clone())).collect();
             let r = Request {
                 key: KEY.lock().unwrap().clone(), wins, icon: self.icon.take(), anchor: self.anchor, monitor: self.monitor,
                 scale: self.s, motion: false, dock: self.dock, side: self.side,
@@ -598,23 +611,28 @@ impl Picker {
         self.drawn = false;
     }
 
-    fn tick(&mut self) {
+    fn endpoint(&self) -> Option<Instant> {
+        crate::frame_pacing::preview_end(self.last, self.open, self.closing, OPEN_SECS, 0.7)
+    }
+
+    fn tick(&mut self, due: bool) {
         if self.cells.is_empty() {
             return;
         }
         let now = Instant::now();
-        let dt = now.duration_since(self.last).as_secs_f32().min(0.05);
-        self.last = now;
+        let ending = self.endpoint().is_some_and(|end| now >= end);
+        let dt = now.duration_since(self.last).as_secs_f32();
+        if due || ending { self.last = now; }
         let mut moving = false;
-        if self.closing {
-            self.open = (self.open - dt / (OPEN_SECS * 0.7)).max(0.0);
+        if self.closing && (due || ending) {
+            self.open = if ending { 0. } else { (self.open - dt / (OPEN_SECS * 0.7)).max(0.0) };
             if self.open <= 0.0 {
                 self.finish();
                 return;
             }
             moving = true;
-        } else if self.open < 1.0 {
-            self.open = (self.open + dt / OPEN_SECS).min(1.0);
+        } else if self.open < 1.0 && (due || ending) {
+            self.open = if ending { 1. } else { (self.open + dt / OPEN_SECS).min(1.0) };
             moving = true;
         }
         if !self.closing && now.duration_since(self.checked).as_secs_f32() >= CHECK_SECS {
@@ -639,6 +657,7 @@ impl Picker {
                 self.close();
             }
         }
+        if self.cells.is_empty() || (!due && !ending && self.drawn) { return; }
         let hover = if self.closing || self.open < 0.6 { None } else { self.hit((p.x - self.pos.0) as f32, (p.y - self.pos.1) as f32) };
         if hover != self.hover {
             self.hover = hover;
@@ -750,25 +769,36 @@ impl Picker {
         }
     }
 
-    /// A click (left: `close` false, wheel button: true) at a window point.
-    fn click(&mut self, x: f32, y: f32, close: bool) {
-        if self.closing || self.cells.is_empty() {
-            return;
-        }
-        match (self.hit(x, y), close) {
-            (Some(Hit::Close(i)), _) | (Some(Hit::Cell(i)), true) => {
-                // WM_CLOSE, as its own close button sends: an app with unsaved work asks first, and then stays
-                crate::shell::close(hwnd_of(self.cells[i].hwnd));
-                self.cells[i].closing = Some(Instant::now());
+    fn target_at(&self, x: f32, y: f32, middle: bool) -> Option<(Target, bool)> {
+        if self.closing { return None; }
+        let (index, close) = match self.hit(x, y)? {
+            Hit::Cell(i) => (i, middle),
+            Hit::Close(i) => (i, true),
+        };
+        let cell = &self.cells[index];
+        cell.closing.is_none().then_some((cell.target, close))
+    }
+
+    // A window can close and move another thumbnail under the pointer mid-click.
+    fn release(&mut self, x: f32, y: f32, middle: bool) -> Option<(Target, bool)> {
+        let pressed = self.pressed.take()?;
+        self.target_at(x, y, middle).filter(|&target| target == pressed)
+    }
+
+    fn click(&mut self, x: f32, y: f32, middle: bool) {
+        let Some((target, close)) = self.release(x, y, middle) else { return };
+        if close {
+            if !target.live() { return; }
+            if let Some(cell) = self.cells.iter_mut().find(|c| c.target == target) {
+                crate::shell::close(hwnd_of(target.hwnd));
+                cell.closing = Some(Instant::now());
                 self.drawn = false;
             }
-            (Some(Hit::Cell(i)), false) => {
-                unsafe {
-                    let _ = PostMessageW(hwnd_of(self.dock), crate::fan::WM_FAN_PICK, WPARAM(self.cells[i].hwnd as usize), LPARAM(0));
-                }
-                self.close();
-            }
-            (None, _) => {}
+        } else {
+            // On selection hide the topmost thumbnails before the real window rises.
+            // Leaving the picker without selecting still uses the normal fade.
+            self.finish();
+            target.post(self.dock);
         }
     }
 }
@@ -788,6 +818,11 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             return LRESULT(0);
         }
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_LBUTTONDOWN | WM_MBUTTONDOWN => {
+            let (x, y) = at();
+            with(|p| p.pressed = p.target_at(x, y, msg == WM_MBUTTONDOWN));
+            return LRESULT(0);
+        }
         WM_LBUTTONUP => {
             let (x, y) = at();
             with(|p| p.click(x, y, false));
@@ -827,15 +862,17 @@ pub fn start() {
         STATE.with(|st| {
             *st.borrow_mut() = Some(Picker {
                 hwnd, cells: Vec::new(), icon: None, s: 1.0, pos: (0, 0), size: (1, 1), lay: Layout::default(), anchor: RECT::default(),
-                monitor: RECT::default(), side: 0, under: None, glass: None, open: 0.0, closing: false, motion: true, hover: None, off_since: None,
+                monitor: RECT::default(), side: 0, under: None, glass: None, open: 0.0, closing: false, motion: true, hover: None, pressed: None, off_since: None,
                 last: now, checked: now, dock: 0, surface: None, drawn: false, thumbs_at: None, keep: None,
             })
         });
         let _running = Running::new(hwnd); // until this thread ends, however it ends
         let open = || with(|p| !p.cells.is_empty()).unwrap_or(false);
+        let mut clock = crate::frame_pacing::Pacer::default();
         let mut msg = MSG::default();
         loop {
             if !open() {
+                clock.reset();
                 // closed: sleep until asked to show
                 if !GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
                     return;
@@ -851,19 +888,12 @@ pub fn start() {
                 DispatchMessageW(&msg);
             }
             if open() {
-                // one step per screen refresh, as the fan does
-                let t = Instant::now();
-                if with(|p| p.closing || p.open < 1.0 || t.duration_since(p.last).as_millis() >= 12).unwrap_or(false) {
-                    with(|p| p.tick());
-                }
-                if with(|p| p.open == 1.0 && !p.closing).unwrap_or(false) {
-                    let _ = MsgWaitForMultipleObjectsEx(None, 16, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-                } else {
-                    let _ = windows::Win32::Graphics::Dwm::DwmFlush();
-                }
-                // no compositor wait (screen off, remote session): don't spin
-                if let Some(rest) = std::time::Duration::from_millis(4).checked_sub(t.elapsed()) {
-                    std::thread::sleep(rest);
+                let due = clock.timer_due(hwnd, Instant::now());
+                if let Some(end) = with(|picker| {
+                    picker.tick(due);
+                    picker.endpoint()
+                }).filter(|_| open()) {
+                    crate::frame_pacing::preview_wait(&clock, end.is_some(), end);
                 }
             }
         }
@@ -984,13 +1014,34 @@ mod tests {
         let (_, pos, size, lay) = layout(n, s, anchor, MON, side);
         let now = Instant::now();
         let cells = (0..n)
-            .map(|i| Cell { hwnd: 0, title: format!("Window {} - a rather long title to cut short", i + 1), text: None, thumb: None, src: (0, 0), still: None, closing: None })
+            .map(|i| Cell { target: Target { hwnd: i as isize + 1, pid: 1, preview: 1 }, title: format!("Window {} - a rather long title to cut short", i + 1), text: None, thumb: None, src: (0, 0), still: None, closing: None })
             .collect();
         Picker {
             hwnd: HWND::default(), cells, icon: None, s, pos, size, lay, anchor, monitor: MON, side, under: None, glass: None,
-            open: 1.0, closing: false, motion: true, hover: None, off_since: None, last: now, checked: now, dock: 0, surface: None,
+            open: 1.0, closing: false, motion: true, hover: None, pressed: None, off_since: None, last: now, checked: now, dock: 0, surface: None,
             drawn: false, thumbs_at: None, keep: None,
         }
+    }
+
+    #[test]
+    fn release_keeps_the_pressed_window_and_action() {
+        let mut p = picker(3, 1.);
+        let (left, top) = p.cell_origin(0);
+        let (x, y) = (left + 10., top + p.lay.cell_h * 0.5);
+        let original = p.target_at(x, y, false).unwrap();
+        p.pressed = Some(original);
+        p.cells.swap(0, 1);
+        assert!(p.release(x, y, false).is_none());
+        p.cells.swap(0, 1);
+        p.pressed = Some(original);
+        p.cells[0].target.pid += 1;
+        assert!(p.release(x, y, false).is_none());
+        p.cells[0].target = original.0;
+        p.pressed = Some(original);
+        assert!(p.release(x, y, true).is_none());
+        p.pressed = Some(original);
+        assert_eq!(p.release(x, y, false), Some(original));
+        assert!(p.release(x, y, false).is_none());
     }
 
     #[test]

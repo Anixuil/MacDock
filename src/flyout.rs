@@ -12,7 +12,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{SetFocus, TrackMouseEvent, TME
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::gfx::{self, Font, Surface};
+use crate::island::theme::{Material, PanelStyle};
 use crate::{push, Ev};
+pub(crate) mod island_fx;
 
 pub const MARGIN: f32 = 13.0; // shadow room around the panel
 const PANEL_FILL: (u8, u8, u8, u8) = (0x1C, 0x1C, 0x1F, 0xF2);
@@ -68,6 +70,22 @@ pub(crate) fn finish_exit(next:Option<crate::menubar::Extra>)->f32 {
         let _=DestroyWindow(e.hwnd);
     }
     resume
+}
+
+/// 淡出中的面板已从 App 移出，仍需由主循环按屏幕刷新推进，结束后立即休眠。
+pub(crate) fn exiting() -> bool {
+    EXIT.get().is_some()
+}
+
+/// 关闭中的窗口仍归属原显示器，按其刷新机会合成淡出。
+pub(crate) fn exit_window() -> Option<HWND> {
+    EXIT.get().map(|exit| exit.hwnd)
+}
+
+pub(crate) fn exit_frame() {
+    if let Some(exit) = EXIT.get() {
+        fade_tick(exit.hwnd);
+    }
 }
 
 fn fade_tick(h:HWND) {
@@ -131,7 +149,7 @@ pub fn release_closed_panels(){
         }
     });
     if let Ok(mut cache)=BACKDROP.try_lock(){cache.take();}
-    SCALED.with(|m|m.borrow_mut().clear());
+    SCALED.with(|m| *m.borrow_mut() = ScaledImages::default());
 }
 pub fn forget_backdrop() {
     *BACKDROP.lock().unwrap() = None;
@@ -186,6 +204,7 @@ pub fn white(a: u8) -> (u8, u8, u8, u8) {
 
 pub enum FlyEv {
     AppDrop(i32,i32,String),
+    CancelPointer,
     Glass,
     Move(i32, i32),
     Leave,
@@ -201,6 +220,7 @@ pub enum FlyEv {
     MenuEscape,
     MenuOutside,
     TrayCheck,
+    Restored,
     Tick,
     Data,
 }
@@ -229,10 +249,47 @@ pub enum Cmd {
     Settings,
 }
 
+type ImageKey = (usize, u64, u32, u32);
+
+/// 一页 35 张 165px 图标已超过 3 MiB。按最近使用顺序逐张淘汰，避免换页时反复清空整页。
+#[derive(Default)]
+struct ScaledImages {
+    entries: std::collections::HashMap<ImageKey, (u64, std::rc::Rc<Pixmap>)>,
+    clock: u64,
+    bytes: usize,
+}
+
+impl ScaledImages {
+    // 两页 208px 图标约 11.6 MiB。面板全部关闭后由 release_closed_panels 释放。
+    const MAX_BYTES: usize = 12 * 1024 * 1024;
+    const MAX_ITEMS: usize = 200;
+
+    fn get(&mut self, key: &ImageKey) -> Option<std::rc::Rc<Pixmap>> {
+        let (age, image) = self.entries.get_mut(key)?;
+        self.clock += 1;
+        *age = self.clock;
+        Some(image.clone())
+    }
+
+    fn insert(&mut self, key: ImageKey, image: std::rc::Rc<Pixmap>) {
+        let bytes = image.data().len();
+        if bytes > 512 * 1024 { return; }
+        while self.entries.len() >= Self::MAX_ITEMS || self.bytes + bytes > Self::MAX_BYTES {
+            let Some(oldest) = self.entries.iter().min_by_key(|(_, (age, _))| *age).map(|(key, _)| *key) else { break };
+            if let Some((_, old)) = self.entries.remove(&oldest) {
+                self.bytes -= old.data().len();
+            }
+        }
+        self.clock += 1;
+        self.bytes += bytes;
+        if let Some((_, old)) = self.entries.insert(key, (self.clock, image)) {
+            self.bytes -= old.data().len();
+        }
+    }
+}
+
 thread_local! {
-    /// Images already scaled to a size, keyed by the source's address, a sample of its pixels and the size:
-    /// a full-screen Launchpad draws 35 icons a frame and scaling them each time was most of a frame.
-    static SCALED: std::cell::RefCell<std::collections::HashMap<(usize, u64, u32, u32), std::rc::Rc<Pixmap>>> = Default::default();
+    static SCALED: std::cell::RefCell<ScaledImages> = Default::default();
 }
 
 fn scaled(img: &Pixmap, dw: u32, dh: u32) -> Option<std::rc::Rc<Pixmap>> {
@@ -244,7 +301,7 @@ fn scaled(img: &Pixmap, dw: u32, dh: u32) -> Option<std::rc::Rc<Pixmap>> {
         sample = sample.rotate_left(7) ^ u32::from_le_bytes([d[i], d[i + 1], d[i + 2], d[i + 3]]) as u64;
     }
     let key = (d.as_ptr() as usize, sample, dw, dh);
-    if let Some(p) = SCALED.with(|m| m.borrow().get(&key).cloned()) {
+    if let Some(p) = SCALED.with(|m| m.borrow_mut().get(&key)) {
         return Some(p);
     }
     let mut small = Pixmap::new(dw, dh)?;
@@ -252,21 +309,68 @@ fn scaled(img: &Pixmap, dw: u32, dh: u32) -> Option<std::rc::Rc<Pixmap>> {
     let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() };
     small.draw_pixmap(0, 0, img.as_ref(), &paint, tf, None);
     let small = std::rc::Rc::new(small);
-    SCALED.with(|m| {
-        let mut m = m.borrow_mut();
-        let bytes=small.data().len();
-        if bytes>512*1024 {return;}
-        if m.len()>=200 || bytes+m.values().map(|p|p.data().len()).sum::<usize>()>3*1024*1024 {
-            m.clear();
-        }
-        m.insert(key, small.clone());
-    });
+    SCALED.with(|m| m.borrow_mut().insert(key, small.clone()));
     Some(small)
+}
+
+#[test]
+fn two_high_dpi_pages_fit_and_eviction_keeps_recent_icons() {
+    let mut cache = ScaledImages::default();
+    let icon = std::rc::Rc::new(Pixmap::new(208, 208).unwrap());
+    let key = |i| (i, 1, 208, 208);
+    for i in 0..70 { cache.insert(key(i), icon.clone()); }
+    for i in 0..70 { assert!(cache.get(&key(i)).is_some()); }
+    for i in 70..150 {
+        assert!(cache.get(&key(0)).is_some());
+        cache.insert(key(i), icon.clone());
+        assert!(cache.bytes <= ScaledImages::MAX_BYTES);
+    }
+    assert!(cache.get(&key(1)).is_none());
+    assert!(cache.get(&key(149)).is_some());
+    assert_eq!(cache.bytes, cache.entries.len() * icon.data().len());
+}
+
+#[test]
+fn cached_icons_match_bicubic_pixels_on_the_window_surface() {
+    let mut icon = Pixmap::new(49, 49).unwrap();
+    for (i, pixel) in icon.data_mut().chunks_exact_mut(4).enumerate() {
+        let a = ((i % 223) + 32) as u8;
+        pixel.copy_from_slice(&[a / 2, a / 3, a / 5, a]);
+    }
+    for side in [32, 96, 165, 208] {
+        let first = scaled(&icon, side, side).unwrap();
+        let cached = scaled(&icon, side, side).unwrap();
+        assert!(std::rc::Rc::ptr_eq(&first, &cached));
+        let mut expected = Pixmap::new(side, side).unwrap();
+        let scale = side as f32 / 49.;
+        let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Bicubic, ..Default::default() };
+        expected.draw_pixmap(0, 0, icon.as_ref(), &paint, Transform::from_scale(scale, scale), None);
+        assert!(cached.data() == expected.data(), "cached icon {side}");
+        let mut surface = Surface::new(side, side).unwrap();
+        surface.bytes().fill(0);
+        let mut hits = Vec::new();
+        let mut ui = Ui { pm: surface.pixmap(), s: 1., ox: 0., oy: 0., mouse: None, pressed: None,
+            spots: &mut hits, w: side as f32, fs: 1., still: true };
+        ui.image(&icon, 0., 0., side as f32, side as f32);
+        assert!(surface.bytes() == expected.data(), "direct surface {side}");
+        let mut backdrop = Pixmap::new(side + 12, side + 7).unwrap();
+        backdrop.fill(Color::from_rgba8(131, 29, 48, 177));
+        for (x,y) in [(0,0), (11,5), (35,9), (-2,-1)] {
+            let mut reference = backdrop.clone();
+            let mut target = backdrop.clone();
+            reference.draw_pixmap(x,y,expected.as_ref(),&PixmapPaint::default(),Transform::identity(),None);
+            let mut ui = Ui { pm: target.as_mut(), s: 1., ox: 0., oy: 0., mouse: None, pressed: None,
+                spots: &mut hits, w: side as f32, fs: 1., still: true };
+            ui.image(&icon, x as f32, y as f32, side as f32, side as f32);
+            assert!(target.data() == reference.data(), "side={side}, x={x}, y={y}");
+        }
+    }
 }
 
 /// Drawing context, in DIPs relative to the panel's content box.
 pub struct Ui<'a> {
-    pm: &'a mut Pixmap,
+    // 一份绘制接口同时借用离屏图层和分层窗口的 DIB，省掉整屏中间副本。
+    pm: tiny_skia::PixmapMut<'a>,
     s: f32,
     ox: f32,
     oy: f32,
@@ -290,12 +394,14 @@ pub struct Spot {
 }
 
 impl Ui<'_> {
+    pub(crate) fn island_scale(&self) -> f32 { self.fs }
+    pub(crate) fn island_viewport(&self) -> (f32,f32) { (-self.oy, self.pm.height() as f32/self.s-self.oy) }
     pub fn flow_offset(&mut self,dx:f32){ self.ox+=dx; }
     // One pointer in content coordinates lights adjacent surfaces, including across gaps.
     pub fn light(&mut self, rect:(f32,f32,f32,f32), r:f32, center:(f32,f32),
                  radius:f32, color:(u8,u8,u8,u8), rim:u8) {
         let tf=self.tf();
-        gfx::glass_light(&mut self.pm.as_mut(),tf,rect,r,center,radius,color,rim);
+        gfx::glass_light(&mut self.pm,tf,rect,r,center,radius,color,rim);
     }
 
     fn panel_light(&mut self,px:f32,py:f32,h:f32) {
@@ -356,7 +462,7 @@ impl Ui<'_> {
         let inside = |p: &(f32, f32)| p.0 >= x && p.0 < x + w && p.1 >= y && p.1 < y + h;
         {
             let mut ui = Ui {
-                pm: &mut pm, s, ox: self.ox - dx0 / s, oy: self.oy - dy0 / s, mouse: self.mouse.filter(inside),
+                pm: pm.as_mut(), s, ox: self.ox - dx0 / s, oy: self.oy - dy0 / s, mouse: self.mouse.filter(inside),
                 pressed: self.pressed, spots: &mut *self.spots, w: self.w, fs: self.fs, still: self.still,
             };
             f(&mut ui);
@@ -406,7 +512,81 @@ impl Ui<'_> {
         self.pm.draw_pixmap(0, 0, pm.as_ref(), &paint, tf, None);
     }
 
+    /// Island transitions do not zoom the foreground. Use the panel's own blank storage at the
+    /// current dimensions, including the extra edge pixel used by layer(). Nested rows have a
+    /// separate buffer. Only allocations are reused, never the previous contents.
+    pub(crate) fn island_layer(
+        &mut self,
+        blank: &mut Vec<u8>,
+        limit: usize,
+        clip: (f32, f32, f32, f32),
+        opacity: f32,
+        draw: impl FnOnce(&mut Ui) -> Option<(f32, f32)>,
+    ) {
+        let (x, y, w, h) = clip;
+        let s = self.s;
+        let (left, top) = (((self.ox + x) * s).floor(), ((self.oy + y) * s).floor());
+        let (dw, dh) = (((w * s).ceil() as u32).saturating_add(1), ((h * s).ceil() as u32).saturating_add(1));
+        let Some(len) = (dw as usize).checked_mul(dh as usize).and_then(|n| n.checked_mul(4)) else {
+            return;
+        };
+        let mut oversized = Vec::new();
+        let storage = if len <= limit { blank } else { &mut oversized };
+        if storage.len() < len {
+            // The moving edge changes the height almost every tick. Grow geometrically up to
+            // the retention limit, then allocate large one-off frames without retaining them.
+            let needed = len.checked_next_power_of_two().unwrap_or(len).min(limit).max(len);
+            if storage.try_reserve_exact(needed - storage.len()).is_err() {
+                return;
+            }
+            storage.resize(len, 0);
+        }
+        let pixels = &mut storage[..len];
+        let Some(pm) = tiny_skia::PixmapMut::from_bytes(pixels, dw, dh) else { return };
+        let first = self.spots.len();
+        let inside = |p: &(f32, f32)| p.0 >= x && p.0 < x + w && p.1 >= y && p.1 < y + h;
+        let split = draw(&mut Ui {
+            pm, s, ox: self.ox - left / s, oy: self.oy - top / s, mouse: self.mouse.filter(inside),
+            pressed: self.pressed, spots: &mut *self.spots, w: self.w, fs: self.fs, still: self.still,
+        });
+
+        // Compact only the newly added hits, in place and in their original z order.
+        let mut write = first;
+        for i in first..self.spots.len() {
+            let hit = self.spots[i];
+            let (l, t) = (hit.x.max(x), hit.y.max(y));
+            let (r, b) = ((hit.x + hit.w).min(x + w), (hit.y + hit.h).min(y + h));
+            if r > l && b > t {
+                self.spots[write] = Spot { id: hit.id, x: l, y: t, w: r - l, h: b - t };
+                write += 1;
+            }
+        }
+        self.spots.truncate(write);
+        // The callback can request a separate reveal above a *fixed* gap between controls.
+        // Draw two non-overlapping views of the same pixels. Never sweep through a label or cover.
+        let (cut, gain) = split.map_or((0, 1.), |(end, gain)| {
+            let row = (((self.oy + end) * s - top).round() as u32).min(dh);
+            (row, gain.clamp(0., 1.))
+        });
+        for (first, rows, alpha) in [(0, cut, opacity * gain), (cut, dh - cut, opacity)] {
+            if rows == 0 || alpha <= 0. { continue; }
+            let start = first as usize * dw as usize * 4;
+            let end = start + rows as usize * dw as usize * 4;
+            if let Some(src) = tiny_skia::PixmapRef::from_bytes(&pixels[start..end], dw, rows) {
+                let paint = PixmapPaint {
+                    opacity: alpha.min(1.), quality: tiny_skia::FilterQuality::Nearest, ..Default::default()
+                };
+                let tf = Transform::from_translate(left, top + first as f32);
+                self.pm.draw_pixmap(0, 0, src, &paint, tf, None);
+            }
+        }
+        pixels.fill(0);
+    }
+
     pub fn pointer(&self)->Option<(f32,f32)>{self.mouse}
+    pub(crate) fn intersects_y(&self,y:f32,h:f32)->bool{
+        y+self.oy+h>0. && (y+self.oy)*self.s<self.pm.height() as f32
+    }
 
     /// Name a clickable spot; returns whether the mouse is over it.
     pub fn hit(&mut self, id: u32, x: f32, y: f32, w: f32, h: f32) -> bool {
@@ -477,6 +657,30 @@ impl Ui<'_> {
 
     pub fn text_w(&self, s: &str, size: f32, weight: i32) -> f32 {
         gfx::measure(s, self.font(size, weight, false)).0 as f32 / self.fs
+    }
+
+    /// 用实际字体测宽并按字符边界拆行，完整保留命令参数中的空白。
+    pub(crate) fn exact_lines(&self,text:&str,width:f32)->Vec<String>{
+        let mut output=Vec::new();
+        let font=Font{face:"Consolas",px:(13.*self.fs).round() as i32,weight:400};
+        for line in text.split('\n'){
+            if line.is_empty(){output.push(String::new());continue}
+            let ends=std::iter::once(0).chain(line.char_indices().map(|(i,c)|i+c.len_utf8())).collect::<Vec<_>>();
+            let mut start=0;
+            while start+1<ends.len(){
+                let limit=(start+128).min(ends.len()-1);
+                let fit=ends[start+1..=limit].partition_point(|end|gfx::measure(&line[ends[start]..*end],font).0 as f32<=width*self.fs);
+                let next=start+fit.max(1);
+                output.push(line[ends[start]..ends[next]].to_string());
+                start=next;
+            }
+        }
+        output
+    }
+
+    pub(crate) fn code_line(&mut self,x:f32,y:f32,line:&str,ink:(u8,u8,u8,u8)){
+        let font=Font{face:"Consolas",px:(13.*self.fs).round() as i32,weight:400};
+        self.draw_text(x,y,line,font,ink);
     }
 
     /// Text with its line box's top at y; returns its width. `max_w` > 0 cuts it with an ellipsis.
@@ -554,6 +758,25 @@ impl Ui<'_> {
     }
 
     /// A Segoe Fluent Icons glyph centred on (cx, cy).
+    /// 控制中心和灵动岛共用相同的上一曲、播放/暂停、下一曲符号与命中顺序。
+    pub(crate) fn media_symbol(&mut self, x:f32, y:f32, index:usize, playing:bool, ink:(u8,u8,u8,u8)) {
+        if index==1 && playing {
+            for dx in [-6.,1.5] {self.fill(x+dx,y-7.,4.5,14.,1.3,ink);}
+            return
+        }
+        let dir=if index==0 {-1.}else{1.};
+        let size=if index==1 {7.5}else{5.4};
+        let mut p=PathBuilder::new();
+        p.move_to(x-dir*size*0.72,y-size);
+        p.line_to(x+dir*size*0.93,y);
+        p.line_to(x-dir*size*0.72,y+size);
+        p.close();
+        self.mark(p,(ink.0,ink.1,ink.2,ink.3.min(249)),0.);
+        if index!=1 {
+            self.line(x+dir*5.6,y-4.8,x+dir*5.6,y+4.8,2.,(ink.0,ink.1,ink.2,ink.3.min(246)));
+        }
+    }
+
     pub fn glyph(&mut self, cx: f32, cy: f32, g: char, size: f32, c: (u8, u8, u8, u8)) {
         let f = self.font(size, 400, true);
         let s = g.to_string();
@@ -567,7 +790,11 @@ impl Ui<'_> {
         let paint = PixmapPaint { opacity: c.3 as f32 / 255.0, ..Default::default() };
         let px = ((self.ox + x) * self.s).round() as i32;
         let py = ((self.oy + y) * self.s).round() as i32;
-        self.pm.draw_pixmap(px, py, t.as_ref(), &paint, Transform::identity(), None);
+        if c.3 == 255 && px >= 0 && py >= 0 {
+            gfx::blit_over(&mut self.pm, &t, px, py);
+        } else {
+            self.pm.draw_pixmap(px, py, t.as_ref(), &paint, Transform::identity(), None);
+        }
         w
     }
 
@@ -578,7 +805,12 @@ impl Ui<'_> {
             if let Some(small) = scaled(img, dw, dh) {
                 let px = ((self.ox + x) * self.s).round() as i32;
                 let py = ((self.oy + y) * self.s).round() as i32;
-                self.pm.draw_pixmap(px, py, (*small).as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+                // 页内平移只合成已经按目标 DPI 采样的像素。负原点仍沿用原有边缘延展规则。
+                if px >= 0 && py >= 0 {
+                    gfx::blit_over(&mut self.pm, &small, px, py);
+                } else {
+                    self.pm.draw_pixmap(px, py, (*small).as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+                }
                 return;
             }
         }
@@ -613,6 +845,36 @@ impl Ui<'_> {
         self.pm.draw_pixmap(0, 0, img.as_ref(), &paint, tf, Some(&mask));
     }
 
+    /// Paint the source directly into the island's rounded destination. Match the moving album
+    /// cover's sampling and source-over blending without a full-surface mask or cached screenshots.
+    pub(crate) fn island_image_rounded(
+        &mut self,
+        image: &Pixmap,
+        frame: (f32, f32, f32, f32),
+        clip: (f32, f32, f32, f32),
+        radius: f32,
+        opacity: f32,
+    ) {
+        use tiny_skia::{FilterQuality, Pattern, SpreadMode};
+        let (x, y, w, h) = frame;
+        if opacity <= 0. || w <= 0. || h <= 0. || !self.intersects_y(clip.1, clip.3) {
+            return;
+        }
+        let s = self.s;
+        let Some(path) = gfx::rrect(
+            (self.ox + clip.0) * s, (self.oy + clip.1) * s, clip.2 * s, clip.3 * s, radius * s,
+        ) else { return };
+        let transform = Transform::from_row(
+            w * s / image.width() as f32, 0., 0., h * s / image.height() as f32,
+            (self.ox + x) * s, (self.oy + y) * s,
+        );
+        let paint = Paint {
+            shader: Pattern::new(image.as_ref(), SpreadMode::Pad, FilterQuality::Bicubic, opacity.min(1.), transform),
+            anti_alias: true, ..Default::default()
+        };
+        self.pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+    }
+
     pub fn divider(&mut self, y: f32) {
         let w = self.w;
         self.fill(0.0, y, w, 1.0, 0.0, white(0x1A));
@@ -631,7 +893,7 @@ impl Ui<'_> {
     /// Wi-Fi bars as a dot and two arcs, dimmed past `bars`.
     pub fn battery(&mut self, x: f32, y: f32, w: f32, h: f32, pct: u8, plugged: bool, charging: bool) {
         let s = self.s;
-        crate::menubar::draw_battery(self.pm, (self.ox + x) * s, (self.oy + y) * s, w * s, h * s, pct, plugged, charging);
+        crate::menubar::draw_battery_layer(&mut self.pm, (self.ox + x) * s, (self.oy + y) * s, w * s, h * s, pct, plugged, charging);
     }
 
     /// Height of one text line at this size.
@@ -680,18 +942,39 @@ impl Ui<'_> {
 
     pub fn wifi(&mut self, x: f32, y: f32, w: f32, h: f32, bars: u8, off: bool) {
         let s = self.s;
-        crate::menubar::draw_wifi(self.pm, (self.ox + x) * s, (self.oy + y) * s, w * s, h * s, bars, off);
+        crate::menubar::draw_wifi_layer(&mut self.pm, (self.ox + x) * s, (self.oy + y) * s, w * s, h * s, bars, off);
     }
 }
 
 /// One extra's body.
 pub trait Content {
+    /// 自动提醒与文件拖入不能打断原窗口输入。明确点击时由系统正常激活。
+    fn no_activate(&self) -> bool { false }
+    fn window_origin(&self)->Option<(i32,i32)>{None}
+    fn focus_spot(&self) -> Option<u32> { None }
+    fn focus_span(&self)->Option<(f32,f32)> {None}
+    fn island_style(&self)->Option<PanelStyle> {None}
+    fn island_hero(&self)->Option<crate::island::shared::Hero>{None}
+    fn island_handoff(&mut self,_mask:crate::island::shared::Mask){}
+    fn island_version(&self)->u64{0}
+    fn island_anchor(&self,_scroll:f32)->Option<(u64,f32)>{None}
+    fn island_y(&self,_key:u64)->Option<f32>{None}
+    fn island_reflow(&self)->bool{false}
+    /// 键盘重排后，测量得到焦点项的新位置。最终一帧也需要跟随。
+    fn island_reorder_focus(&mut self)->Option<(f32,f32)>{None}
+    fn island_body_opacity(&self)->f32{1.}
+    fn island_cancel_input(&mut self){}
+    #[cfg(test)]
+    fn preview_island_tool(&mut self,_page:crate::island::api::Page,_scroll:f32)->bool{false}
+    fn accessibility(&self,_hwnd:HWND,_spots:&[Spot],_origin:(i32,i32),_scale:f32,_clip:windows::Win32::Foundation::RECT){}
+    fn accessible_action(&mut self,_id:u32,_focus:bool){}
     /// A fixed-height panel can skip the full scratch surface and measure pass.
     fn fixed_height(&self)->Option<f32>{None}
     fn panel_fill(&self)->(u8,u8,u8,u8){PANEL_FILL}
     fn quick_editor(&mut self,_:crate::dock::quick::editor::Editor){}
     fn app_drop(&mut self,_:u32,_:String){}
     fn editing_apps(&self)->bool{false}
+    fn editing_number(&self) -> bool { false }
     fn sync_settings(&mut self,_:&crate::config::Config){}
     /// Window width in DIPs, the 13 px shadow margin on both sides included (as Flyout.cs).
     fn width(&self) -> f32;
@@ -736,6 +1019,10 @@ pub trait Content {
         0
     }
     fn tick(&mut self) {}
+    /// 只推进过渡状态。设备查询和内容轮询仍由各自的计时器触发。
+    fn animation_frame(&mut self) {}
+    /// 即使用户选择很低的帧率，已开始的内容动画也应按时提交最后一帧。
+    fn animation_deadline(&self) -> Option<std::time::Instant> { None }
     /// A worker posted WM_FLY_DATA: pick up its results.
     fn data(&mut self) {}
     /// Screen rects of spots, for apps that anchor their popups to a tray icon.
@@ -779,9 +1066,64 @@ pub trait Content {
     }
 }
 
+/// 只移动超出视口的距离，避免重排时已可见的焦点在列表中跳动。
+fn focused_scroll(scroll: f32, (y, height): (f32, f32), room: f32, overflow: f32) -> f32 {
+    scroll.min(y).max(y + height - room).clamp(0., overflow)
+}
+
+#[test]
+fn moving_a_focused_row_scrolls_only_past_the_viewport_edges() {
+    // 高 34、间隔 3 的工具行在短视口中上下重排。
+    let reveal = |scroll, y| focused_scroll(scroll, (y, 34.), 150., 74.);
+    assert_eq!(reveal(0., 116.), 0.);
+    assert_eq!(reveal(0., 130.), 14.);
+    assert_eq!(reveal(14., 153.), 37.);
+    assert_eq!(reveal(37., 116.), 37.);
+    assert_eq!(reveal(74., 42.), 42.);
+    assert_eq!(reveal(37., 205.), 74.);
+}
+
+fn settings_action_repeat(key: usize, flags: isize) -> bool {
+    matches!(key, 13 | 27 | 32) && flags & (1 << 30) != 0
+}
+
+fn fullscreen_scale(sw: i32, sh: i32, width: f32, height: f32, dpi: f32) -> f32 {
+    (sh.max(1) as f32 * 0.9 / height).min(sw.max(1) as f32 * 0.9 / width).min(1.6 * dpi)
+}
+
+#[test]
+fn fullscreen_settings_fit_after_showing_all_animation_controls() {
+    for (w, h, dpi) in [(1280, 720, 1.25), (1920, 1080, 1.75), (3120, 2080, 2.)] {
+        let scale = fullscreen_scale(w, h, 742., 670., dpi);
+        assert!(scale * 670. <= h as f32 * 0.9 + 0.001);
+        assert!(scale * 742. <= w as f32 * 0.9 + 0.001);
+        let top = (h as f32 / scale - 670.) / 2. + 14.;
+        assert!(top > 0. && (top + 633.) * scale < h as f32);
+    }
+}
+
+#[test]
+fn settings_debounce_actions_but_repeat_digits_and_navigation() {
+    for key in [13, 27, 32] {
+        assert!(!settings_action_repeat(key, 1));
+        assert!(settings_action_repeat(key, (1 << 30) | 1));
+    }
+    for key in [8, 37, 39, 48, 57] { assert!(!settings_action_repeat(key, 1 << 30)); }
+}
+
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let (x, y) = ((lp.0 & 0xFFFF) as i16 as i32, ((lp.0 >> 16) & 0xFFFF) as i16 as i32);
     match msg {
+        crate::island::api::WAKE => crate::island::send(crate::island::Event::Wake),
+        WM_GETOBJECT=>if let Some(result)=crate::island::accessibility::get_object(h,wp,lp){return result},
+        crate::island::accessibility::INVOKE|crate::island::accessibility::FOCUS=>{
+            crate::island::send(crate::island::Event::Accessible(h.0 as isize,wp.0 as u32,msg==crate::island::accessibility::FOCUS));
+            return LRESULT(0)
+        }
+        WM_CLOSE if !GetPropW(h,w!("MacDockIsland")).is_invalid()=>{
+            push(Ev::Fly(h.0 as isize,FlyEv::MenuOutside));
+            return LRESULT(0)
+        }
         WM_MOUSEMOVE => push(Ev::Fly(h.0 as isize, FlyEv::Move(x, y))),
         WM_MOUSELEAVE => push(Ev::Fly(h.0 as isize, FlyEv::Leave)),
         WM_DROPFILES => {
@@ -807,8 +1149,12 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             push(Ev::Fly(h.0 as isize, FlyEv::Down(x, y)));
         }
         WM_LBUTTONUP => {
-            let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
             push(Ev::Fly(h.0 as isize, FlyEv::Up(x, y)));
+            // ReleaseCapture 同步触发 WM_CAPTURECHANGED，先入队 Up，避免把合法的松开当成取消。
+            let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+        }
+        WM_CAPTURECHANGED|WM_CANCELMODE if !GetPropW(h,w!("MacDockIsland")).is_invalid()=>{
+            push(Ev::Fly(h.0 as isize, FlyEv::CancelPointer));
         }
         WM_RBUTTONUP => push(Ev::Fly(h.0 as isize, FlyEv::RightUp(x, y))),
         WM_MOUSEWHEEL => push(Ev::Fly(h.0 as isize, FlyEv::Wheel(((wp.0 >> 16) & 0xFFFF) as i16 as i32))),
@@ -816,21 +1162,42 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             push(Ev::Fly(h.0 as isize, FlyEv::HWheel(((wp.0 >> 16) & 0xFFFF) as i16 as i32)));
             return LRESULT(1); // handled, so the driver doesn't fall back to other messages
         }
+        // 长按确认键不能反复保存，长按 Esc 只撤销当前编辑。数字、方向键和退格仍可连发。
+        WM_KEYDOWN | WM_CHAR if settings_action_repeat(wp.0, lp.0)
+            && !GetPropW(h, w!("MacDockSettings")).is_invalid() => return LRESULT(0),
         WM_CHAR => {
             if let Some(c) = char::from_u32(wp.0 as u32) {
                 push(Ev::Fly(h.0 as isize, FlyEv::Char(c)));
             }
             return LRESULT(0);
         }
+        WM_KEYDOWN if !GetPropW(h,w!("MacDockIsland")).is_invalid()=>{
+            use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState,VK_CONTROL,VK_SHIFT,VK_MENU};
+            let key=wp.0 as u32;
+            let repeat=lp.0&(1<<30)!=0;
+            if matches!(key,0x59|0x4e|0x54) && GetKeyState(VK_CONTROL.0 as i32)<0
+                && GetKeyState(VK_SHIFT.0 as i32)<0 && GetKeyState(VK_MENU.0 as i32)>=0 {
+                if !repeat{crate::island::send(crate::island::Event::ApprovalKey(h.0 as isize,key));}
+                return LRESULT(0)
+            }
+            if !repeat||!matches!(key,13|32){push(Ev::Fly(h.0 as isize,FlyEv::Key(key)));}
+        }
         WM_KEYDOWN => push(Ev::Fly(h.0 as isize, FlyEv::Key(wp.0 as u32))),
         WM_ACTIVATE if (wp.0 & 0xFFFF) == 0 => push(Ev::Fly(h.0 as isize, FlyEv::Deactivated)),
         WM_TIMER if wp.0==TIMER_EXIT => {fade_tick(h);return LRESULT(0);}
-        WM_NCDESTROY => {if EXIT.get().is_some_and(|e|e.hwnd==h){EXIT.set(None);}}
+        WM_NCDESTROY => {
+            let _ = RemovePropW(h, w!("MacDockSettings"));
+            if !GetPropW(h,w!("MacDockIsland")).is_invalid(){
+                crate::island::accessibility::remove(h);
+                let _=RemovePropW(h,w!("MacDockIsland"));
+            }
+            if EXIT.get().is_some_and(|e|e.hwnd==h){EXIT.set(None);}
+        }
         WM_TIMER if wp.0==crate::backdrop::PANEL_TIMER => push(Ev::Fly(h.0 as isize, FlyEv::Glass)),
         WM_TIMER if wp.0==TIMER_TRAY_MENU => push(Ev::Fly(h.0 as isize, FlyEv::TrayCheck)),
         WM_TIMER if wp.0==TIMER_TICK => push(Ev::Fly(h.0 as isize, FlyEv::Tick)),
         // back from minimized (Alt+Tab, the taskbar): paint the layered surface again
-        WM_SIZE if wp.0 as u32 == SIZE_RESTORED => push(Ev::Fly(h.0 as isize, FlyEv::Tick)),
+        WM_SIZE if wp.0 as u32 == SIZE_RESTORED => push(Ev::Fly(h.0 as isize, FlyEv::Restored)),
         WM_FLY_DATA => push(Ev::Fly(h.0 as isize, FlyEv::Data)),
         _ => {}
     }
@@ -871,9 +1238,37 @@ fn work_bottom_px() -> i32 {
     }
 }
 
+/// 已拔出的显示器可能留下负坐标。先把窗口顶部放回工作区，再量可用高度，避免底部无法滚到。
+fn island_room(area: windows::Win32::Foundation::RECT, requested: i32, dpi: f32) -> (i32, f32) {
+    let minimum=((160.+2.*MARGIN)*dpi).ceil() as i32;
+    let top=requested.min(area.bottom.saturating_sub(minimum)).max(area.top);
+    let height=((area.bottom-top) as f32/dpi-2.*MARGIN).max(1.);
+    (top,height)
+}
+
+#[cfg(test)]
+mod island_geometry {
+    use super::*;
+    use windows::Win32::Foundation::RECT;
+
+    #[test]
+    fn detached_window_remeasures_after_monitor_removal() {
+        for (top,bottom,dpi) in [(0,720,1.25),(-1080,-32,1.5),(60,540,2.),(20,240,1.5)] {
+            let area=RECT{left:-1920,top,right:0,bottom};
+            for saved in [-3500,top,top+12,bottom+800]{
+                let (y,room)=island_room(area,saved,dpi);
+                assert!(y>=top);
+                assert!(y+((room+2.*MARGIN)*dpi).ceil() as i32<=bottom+1);
+                if saved<top {assert_eq!(y,top);}
+                assert!(room<1000.);
+            }
+        }
+    }
+}
+
 // Blend straight into the layered window's DIB. The old path allocated
 // a full copy of the lens and another transformed frame on every tick.
-fn compose_panel(sf:&mut Surface,glass:&Pixmap,labels:&Pixmap,s:f32,t:f32) {
+fn compose_panel(sf:&mut Surface,glass:&Pixmap,labels:&Pixmap,s:f32,t:f32,center_anchor:bool) {
     if t>=1. {
         sf.bytes().copy_from_slice(glass.data());
         gfx::blit_over(&mut sf.pixmap(),labels,0,0);
@@ -881,7 +1276,7 @@ fn compose_panel(sf:&mut Surface,glass:&Pixmap,labels:&Pixmap,s:f32,t:f32) {
     }
     let e=gfx::reveal(t);
     let z=0.96+0.04*e;
-    let ax=sf.w as f32-MARGIN*s;
+    let ax=if center_anchor{sf.w as f32*0.5}else{sf.w as f32-MARGIN*s};
     let ay=MARGIN*s;
     let mut dst=sf.pixmap();
     dst.fill(Color::TRANSPARENT);
@@ -914,7 +1309,7 @@ fn direct_panel_matches_two_buffer_animation() {
                 gfx::blit_over(&mut reference.as_mut(),&labels,0,0);
             }
             sf.bytes().fill(255);
-            compose_panel(&mut sf,&glass,&labels,s,t);
+            compose_panel(&mut sf,&glass,&labels,s,t,false);
             assert!(sf.bytes()==reference.data(),"scale {s}, progress {t}");
         }
     }
@@ -937,12 +1332,14 @@ pub struct Flyout {
     press: Option<u32>,
     spots: Vec<Spot>,
     surface: Option<Surface>,
-    /// the Launchpad's frame: the backdrop with the content drawn straight over it
-    stage_pm: Option<Pixmap>,
+    /// 启动台仅在搜索框聚焦并结束过渡后需要光标计时器。
+    caret_armed: bool,
     // Reuse the unscaled foreground only during the 170ms reveal.
     opening_layer: Option<Pixmap>,
     /// the glass window's body (shadow, lens of the screen behind it, tint), built once when it opens
     glass: Option<Pixmap>,
+    island_style:Option<PanelStyle>,
+    island_fx:Option<Box<island_fx::Visual>>,
     /// the blurred screen behind a growing glass window, and the panel height its glass was cut for
     under: Option<Pixmap>,
     glass_h: f32,
@@ -964,10 +1361,80 @@ pub struct Flyout {
     resume_ms:f32,
     born: std::time::Instant,
     anim_timer: bool,
-    last_anim: std::time::Instant,
+    last_glass: Option<(std::time::Instant, (i32, i32), u32, u32)>,
+    frame_clock: crate::frame_stats::FrameClock,
     /// a panel taller than the screen scrolls: how far (DIPs), and how far it can
     scroll: f32,
     overflow: f32,
+}
+
+/// 用隐藏窗口测试真实的层合成与事件合并，不查询设备、不捕获桌面。
+#[test]
+fn cached_opening_follows_refresh_without_speeding_up_content_ticks() {
+    use std::{cell::Cell, rc::Rc, time::{Duration, Instant}};
+
+    #[derive(Default)]
+    struct Counts {
+        polls: Cell<u32>,
+        animation: Cell<u32>,
+        draws: Cell<u32>,
+        position: Cell<f32>,
+    }
+    struct Probe(Rc<Counts>);
+    impl Content for Probe {
+        fn width(&self) -> f32 { 210. }
+        fn island_style(&self) -> Option<PanelStyle> {
+            Some(PanelStyle { material: Material::Classic, fill: PANEL_FILL, light: false })
+        }
+        fn draw(&mut self, ui: &mut Ui) -> f32 {
+            self.0.draws.set(self.0.draws.get() + 1);
+            ui.hit(1, 0., 0., 100., 30.);
+            ui.fill(0., 0., self.0.position.get() * 100., 30., 6., white(160));
+            40.
+        }
+        fn tick(&mut self) { self.0.polls.set(self.0.polls.get() + 1); }
+        fn animation_frame(&mut self) { self.0.animation.set(self.0.animation.get() + 1); }
+        fn drag(&mut self, _id: u32, fraction: f32) { self.0.position.set(fraction); }
+    }
+    let counts = Rc::new(Counts::default());
+    let mut panel = Flyout::prepare_at(crate::menubar::Extra::ControlCenter,
+        Box::new(Probe(counts.clone())), 400, 36, 1., None);
+    assert!(!unsafe { IsWindowVisible(panel.hwnd).as_bool() });
+    let draws = counts.draws.get();
+    assert!(panel.opening_layer.is_some());
+    // 使用确定的 240 Hz 时间点，慢速调试构建也必须在开场内连续复用缓存。
+    for frame in 1..=8 {
+        panel.anim_tick_at(panel.born + Duration::from_secs_f64(frame as f64 / 240.));
+        assert!(panel.animating() && panel.opening_layer.is_some());
+    }
+    assert_eq!(counts.draws.get(), draws);
+    assert_eq!(counts.animation.get(), 0);
+    assert_eq!(counts.polls.get(), 0);
+    let (s, ox, oy) = panel.view;
+    let (x,y) = ((s * ox) as i32, (s * (oy + 8.)) as i32);
+    panel.handle(FlyEv::Down(x + 5, y));
+    let draws = counts.draws.get();
+    let born = panel.born;
+    for px in 6..=80 { panel.handle(FlyEv::Move(x + px, y)); }
+    assert_eq!(counts.position.get(), 0.8);
+    assert_eq!(counts.draws.get(), draws);
+    panel.anim_tick();
+    assert_eq!(counts.draws.get(), draws + 1);
+    assert_eq!(panel.born, born);
+    assert_eq!(counts.polls.get(), 0);
+    panel.born = Instant::now() - Duration::from_millis(300);
+    panel.anim_tick();
+    assert!(!panel.animating());
+    let stopped = counts.draws.get();
+    panel.anim_tick();
+    assert_eq!(counts.draws.get(), stopped);
+    let before = counts.animation.get();
+    panel.handle(FlyEv::Tick);
+    panel.anim_tick();
+    assert_eq!(counts.polls.get(), 1);
+    assert_eq!(counts.animation.get(), before + 1);
+    assert!(!panel.animating());
+    unsafe { DestroyWindow(panel.hwnd).unwrap(); }
 }
 
 #[test]
@@ -1012,46 +1479,98 @@ impl Flyout {
     }
 
     fn open_at(kind:crate::menubar::Extra,content:Box<dyn Content>,right_px:i32,top_px:i32,dpi:f64,bottom:Option<i32>)->Self{
+        let f=Self::prepare_at(kind,content,right_px,top_px,dpi,bottom);
+        f.show_prepared();
+        f
+    }
+
+    pub(crate) fn show_prepared(&self){
+        let f=self;
+        let hwnd=f.hwnd;
+        unsafe {
+            if f.content.no_activate() {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(hwnd);
+                let _ = SetFocus(hwnd);
+            }
+            if f.island_fx.is_none() && !f.kind.centred() && f.island_style.is_none_or(PanelStyle::uses_backdrop) { crate::backdrop::PanelFeed::arm(hwnd); }
+            let p = f.content.period_ms();
+            if p > 0 && !f.stage {
+                SetTimer(hwnd, TIMER_TICK, p, None);
+            }
+        }
+    }
+
+    /// 将窗口与绘制资源的准备和激活分开。隐藏控件的回归测试无需抢占用户桌面。
+    fn prepare_at(kind:crate::menubar::Extra,content:Box<dyn Content>,right_px:i32,top_px:i32,dpi:f64,bottom:Option<i32>)->Self{
+        Self::prepare_base(kind,content,right_px,top_px,dpi,bottom,None)
+    }
+
+    fn prepare_base(kind:crate::menubar::Extra,content:Box<dyn Content>,right_px:i32,top_px:i32,dpi:f64,bottom:Option<i32>,island_fx:Option<Box<island_fx::Visual>>)->Self{
         let mut notice=(bottom.is_some()||kind==crate::menubar::Extra::Notifications).then(crate::display::cursor_work_area);
         if let (Some((area,_)),Some(edge))=(&mut notice,bottom){area.bottom=area.bottom.min(edge);}
-        let settings=kind==crate::menubar::Extra::Settings && bottom.is_none();
-        if settings {notice=Some(crate::display::cursor_work_area());}
+        let settings=kind.is_window() && bottom.is_none();
+        let moved=content.window_origin();
+        if settings {
+            notice=Some(moved.map_or_else(crate::display::cursor_work_area,|(x,y)|
+                crate::display::work_at(windows::Win32::Foundation::POINT{x:x+20,y:y+20})));
+        }
         let notice_area=notice.map(|v|v.0);
         let dpi=notice.map_or_else(||content.centered_work_area().map_or(dpi,|(_,scale)|scale),|v|v.1);
         let (dpi,top_px)=if let Some(r)=notice_area.filter(|_|settings) {
             let scale=Self::settings_scale(content.width() as f64,r.right-r.left,dpi);
             (scale,r.top+(top_px.max(0) as f64).min(80.*scale) as i32)
         } else {(dpi,notice_area.map_or(top_px,|r|r.top+(10.*dpi) as i32))};
+        let dpi=if kind==crate::menubar::Extra::Island {
+            Self::settings_scale(content.width() as f64,unsafe{GetSystemMetrics(SM_CXSCREEN)},dpi)
+        } else {dpi};
         let window = kind.is_window();
         let prior=unsafe { GetForegroundWindow() };
         let origin=(!kind.centred() && !prior.0.is_null()).then(||(prior,crate::shell::window_pid(prior)));
         let resume_ms=finish_exit(Some(kind));
         let hwnd = create_window(window);
+        if kind == crate::menubar::Extra::Settings {
+            unsafe { let _ = SetPropW(hwnd, w!("MacDockSettings"), windows::Win32::Foundation::HANDLE(1usize as _)); }
+        }
+        if matches!(kind,crate::menubar::Extra::Island|crate::menubar::Extra::IslandWindow) {
+            let tag=if kind==crate::menubar::Extra::IslandWindow{2usize}else{1};
+            unsafe {let _=SetPropW(hwnd,w!("MacDockIsland"),windows::Win32::Foundation::HANDLE(tag as _));}
+        }
         let screen_w_px = unsafe { GetSystemMetrics(SM_CXSCREEN) };
         let mut f = Flyout {
+            island_fx,
             hwnd, kind, content, from_dock:bottom.is_some(),notice_area, origin, dpi: dpi as f32, right_px, top_px, screen_w_px, pos: (0, 0), mouse: None, hot: None,
-            press: None, spots: Vec::new(), surface: None, stage_pm: None, opening_layer: None, glass: None, under: None, feed: Default::default(), glass_h: 0.0, tracking: false, stay_open: window, menu_escape:false, tray_menu: None, window, moved: None,
-            full: false, view: (dpi as f32, 0.0, 0.0), stage: false, resume_ms, born: std::time::Instant::now(), anim_timer: false, last_anim: std::time::Instant::now(),
+            press: None, spots: Vec::new(), surface: None, caret_armed: false, opening_layer: None, glass: None, island_style:None, under: None, feed: Default::default(), glass_h: 0.0, tracking: false, stay_open: window, menu_escape:false, tray_menu: None, window, moved,
+            full: false, view: (dpi as f32, 0.0, 0.0), stage: false, resume_ms, born: std::time::Instant::now(), anim_timer: false, last_glass: None,
+            frame_clock: Default::default(),
             scroll: 0.0, overflow: 0.0,
         };
         f.content.opened(hwnd.0 as isize);
         // the animation starts once it can be seen: setting up the content can take a while (Control Center)
         f.born = std::time::Instant::now()-std::time::Duration::from_secs_f32(resume_ms/1000.);
         f.render();
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOW);
-            let _ = SetForegroundWindow(hwnd);
-            let _ = SetFocus(hwnd);
-            if !f.kind.centred() { crate::backdrop::PanelFeed::arm(hwnd); }
-            let p = f.content.period_ms();
-            if p > 0 {
-                SetTimer(hwnd, TIMER_TICK, p, None);
-            }
-        }
         f
     }
 
+    #[cfg(test)]
+    pub(crate) fn hidden_island(content:Box<dyn Content>,dpi:f64)->Self{
+        assert!(!content.island_style().expect("a real island panel").uses_backdrop());
+        Self::prepare_island(crate::menubar::Extra::Island,content,600,32,dpi,None,None)
+    }
+
     pub fn close(&mut self) {
+        if self.island_fx.is_some(){
+            // 强制切到其他类型的弹层时立即释放。正常收起由 Host 驱动可反向的退场。
+            self.remove_island_input();
+            unsafe {let _=DestroyWindow(self.hwnd);}
+            self.hwnd=HWND::default();
+            return;
+        }
+        if matches!(self.kind,crate::menubar::Extra::Island|crate::menubar::Extra::IslandWindow) {
+            crate::island::accessibility::remove(self.hwnd);
+        }
         unsafe { let _ = KillTimer(self.hwnd, TIMER_TRAY_MENU); }
         self.content.closing();
         PANEL_CLOSED.with(|t|t.set(Some(std::time::Instant::now())));
@@ -1059,7 +1578,7 @@ impl Flyout {
         self.feed = Default::default();
         self.anim_timer = false;
         unsafe {
-            if !motion() || IsIconic(self.hwnd).as_bool() {
+            if !motion() || !self.content.motion() || IsIconic(self.hwnd).as_bool() {
                 let _ = DestroyWindow(self.hwnd);
                 return;
             }
@@ -1069,7 +1588,10 @@ impl Flyout {
             SetWindowLongW(self.hwnd,GWL_EXSTYLE,ex|WS_EX_TRANSPARENT.0 as i32);
             let opacity=gfx::reveal(self.born.elapsed().as_secs_f32()*1000./PANEL_IN_MS);
             EXIT.set(Some(Exit{hwnd:self.hwnd,kind:self.kind,began:std::time::Instant::now(),opacity}));
-            if SetTimer(self.hwnd,TIMER_EXIT,10,None)==0 {finish_exit(None);}
+            // 系统菜单的嵌套消息循环可能暂停主循环，保留到期清理，避免每 10 ms 重复唤醒。
+            if SetTimer(self.hwnd, TIMER_EXIT, PANEL_OUT_MS as u32, None) == 0 {
+                finish_exit(None);
+            }
         }
     }
 
@@ -1095,6 +1617,62 @@ impl Flyout {
         self.render();
     }
 
+    pub(crate) fn island_scroll(&self)->f32 { self.scroll }
+    pub(crate) fn island_position(&self)->Option<(i32,i32)> {self.moved}
+
+    pub(crate) fn island_accessible_action(&mut self,id:u32,focus:bool) {
+        self.content.accessible_action(id,focus);
+        if focus{self.raise();}
+    }
+
+    /// 岛在菜单栏下方向下展开。缩放或位置改变后原先缓存的背景已不在同一屏幕区域。
+    pub(crate) fn refresh_island(&mut self,center:i32,top:i32,dpi:f64,scroll:Option<f32>,redraw:bool){
+        use crate::menubar::Extra;
+        let mut dirty=redraw;
+        if self.kind==Extra::Island {
+            let width=unsafe{GetSystemMetrics(SM_CXSCREEN)};
+            let scale=Self::settings_scale(self.content.width() as f64,width,dpi) as f32;
+            if self.right_px!=center||self.top_px!=top||self.dpi!=scale||self.screen_w_px!=width {
+                self.right_px=center;self.top_px=top;self.dpi=scale;self.screen_w_px=width;
+                self.glass=None;self.under=None;self.opening_layer=None;self.surface=None;
+                dirty=true;
+            }
+        }else if self.kind==Extra::IslandWindow {
+            dirty|=self.refresh_popout_screen();
+        }
+        if let Some(value)=scroll {
+            self.scroll=value;self.mouse=None;self.hot=None;self.press=None;
+            self.content.island_cancel_input();
+            dirty=true;
+        }
+        if let Some(fx)=self.island_fx.as_mut() {
+            fx.changed(scroll.is_some(),dirty);
+            dirty|=fx.material_dirty(self.content.island_style(),self.dpi);
+        }
+        if dirty {self.render();}
+    }
+
+    fn refresh_popout_screen(&mut self)->bool{
+        let (x,y)=self.moved.unwrap_or(self.pos);
+        let pt=windows::Win32::Foundation::POINT{x:x.saturating_add(24),y:y.saturating_add(24)};
+        let (area,scale)=crate::display::work_at(pt);
+        let dpi=Self::settings_scale(self.content.width() as f64,area.right-area.left,scale) as f32;
+        if self.dpi==dpi && self.notice_area==Some(area){return false}
+        self.dpi=dpi;
+        self.notice_area=Some(area);
+        true
+    }
+
+    pub(crate) fn island_zone(&self)->Option<windows::Win32::Foundation::RECT>{
+        if let Some(fx)=&self.island_fx{return fx.zone(self.pos);}
+        let s=self.surface.as_ref()?;
+        let m=(MARGIN*self.dpi).round() as i32;
+        Some(windows::Win32::Foundation::RECT{
+            left:self.pos.0+m,top:self.pos.1+m,
+            right:self.pos.0+s.w as i32-m,bottom:self.pos.1+s.h as i32-m,
+        })
+    }
+
     fn set_full(&mut self, on: bool) {
         self.full = on;
         unsafe {
@@ -1112,6 +1690,8 @@ impl Flyout {
             let mut r = windows::Win32::Foundation::RECT::default();
             if GetWindowRect(self.hwnd, &mut r).is_ok() {
                 self.moved = Some((r.left, r.top));
+                // 先切换到新屏的工作区，再做下一次绘制的边界限制。
+                if self.kind==crate::menubar::Extra::IslandWindow {self.refresh_popout_screen();}
             }
         }
     }
@@ -1124,6 +1704,10 @@ impl Flyout {
     }
 
     fn spot_at(&self, p: (f32, f32)) -> Option<Spot> {
+        if let Some(fx)=&self.island_fx {
+            let (s,ox,oy)=self.view;
+            if !fx.accepts((p.0+ox)*s,(p.1+oy)*s){return None}
+        }
         // last drawn wins: rows first, buttons inside them after
         self.spots.iter().rev().find(|s| p.0 >= s.x && p.0 < s.x + s.w && p.1 >= s.y && p.1 < s.y + s.h).copied()
     }
@@ -1134,10 +1718,17 @@ impl Flyout {
 
     /// Returns true when the flyout should close (and the Cmd to run after).
     pub fn handle(&mut self, e: FlyEv) -> Option<Cmd> {
+        if matches!(e,FlyEv::CancelPointer) && self.press.is_none(){return None}
+        if self.island_style.is_some() && matches!(e,FlyEv::Wheel(_)|FlyEv::HWheel(_)|FlyEv::Deactivated|FlyEv::CancelPointer) {
+            self.press=None;
+            self.content.island_cancel_input();
+        }
         if matches!(e,FlyEv::Down(..)|FlyEv::RightUp(..)|FlyEv::Wheel(_)|FlyEv::Key(0..=26|28..)|FlyEv::Char(_)){self.menu_escape=false;}
+        let coalesce = matches!(e, FlyEv::Wheel(_) | FlyEv::HWheel(_) | FlyEv::Data | FlyEv::Tick);
         let editing=self.content.editing_apps();
         let mut cmd = Cmd::None;
         match e {
+            FlyEv::CancelPointer=>{}
             FlyEv::AppDrop(x,y,path) => {
                 if let Some(s)=self.spot_at(self.to_content(x,y)){self.content.app_drop(s.id,path);}
             }
@@ -1162,16 +1753,12 @@ impl Flyout {
                     self.hot = hot;
                     self.content.hover(hot);
                 }
-                // Coalesce high-rate pointer events at the existing display tick. Never
-                // delay slider writes or schedule a radio/media poll for light movement.
-                if self.pointer_light() {
-                    self.opening_layer=None;
-                    self.anim_timer=true;
-                    return None;
-                }
-                if !changed && self.press.is_none() && !self.content.redraw_on_move() {
+                if !changed && self.press.is_none() && !self.pointer_light() && !self.content.redraw_on_move() {
                     return None; // nothing under the mouse looks different
                 }
+                // 按下、拖动状态和命中逻辑仍立即处理，只合并同一帧内的重复绘制。
+                self.request_frame();
+                return None;
             }
             FlyEv::Leave => {
                 self.tracking = false;
@@ -1209,6 +1796,7 @@ impl Flyout {
                         cmd = self.content.click_at(id, Self::frac(&s, p), self.hwnd, anchor);
                     }
                 }
+                if self.island_style.is_some(){self.content.island_cancel_input();}
             }
             FlyEv::RightUp(x, y) => {
                 if self.content.editing_apps() && self.press.is_some(){self.press=None;self.render();return None;}
@@ -1227,16 +1815,31 @@ impl Flyout {
             }
             FlyEv::Wheel(d) => self.content.wheel(d),
             FlyEv::HWheel(d) => self.content.hwheel(d),
+            // 数字由 WM_CHAR 单独处理，避免同一个按键触发两次全窗绘制。
+            FlyEv::Char(c) if self.kind == crate::menubar::Extra::Settings
+                && (!self.content.editing_number() || matches!(c, '\t' | '\r' | ' ' | '\u{1b}')) => return None,
+            FlyEv::Key(key) if self.kind == crate::menubar::Extra::Settings
+                && !matches!(key, 9 | 13 | 27 | 32 | 35..=40 | 46) => return None,
             FlyEv::Char(c) => cmd = self.content.char(c),
             FlyEv::MenuEscape=>{self.menu_escape=true;return None;}
             FlyEv::MenuOutside=>return Some(Cmd::Close),
             FlyEv::Key(0x1B) if self.menu_escape=>{self.restore_focus();return Some(Cmd::Close);}
-            FlyEv::Key(0x1B) if self.full => self.set_full(false),
+            FlyEv::Key(0x1B) if self.full && !self.content.editing_number() => self.set_full(false),
             FlyEv::Key(0x1B) => {
                 cmd=self.content.escape();
                 if matches!(cmd,Cmd::Close) {self.restore_focus();}
             }
-            FlyEv::Key(vk) => cmd = self.content.key(vk),
+            FlyEv::Key(vk) => {
+                cmd=self.content.key(vk);
+                let focused=self.content.focus_span().or_else(||self.content.focus_spot()
+                    .and_then(|id|self.spots.iter().find(|s|s.id==id)).map(|s|(s.y,s.h)));
+                if let Some((y,height))=focused {
+                    if let Some(sf)=self.surface.as_ref(){
+                        let room=sf.h as f32/self.dpi-2.*(MARGIN+self.content.padding().1);
+                        self.scroll=focused_scroll(self.scroll,(y,height),room,self.overflow);
+                    }
+                }
+            }
             FlyEv::Deactivated => {
                 // Menu focus changes are queued while its modal pump owns the thread.
                 if self.kind==crate::menubar::Extra::Launchpad {
@@ -1254,13 +1857,30 @@ impl Flyout {
                     .and_then(|m| m.dismiss(self.hwnd).then_some(Cmd::Close));
             }
             FlyEv::Glass => {
+                if self.island_fx.is_some(){
+                    self.refresh_island_glass();
+                    return None;
+                }
+                if self.island_style.is_some_and(|style|!style.uses_backdrop()){return None}
                 let sf = self.surface.as_ref()?;
+                // 仅在用户授权且持续超负荷时合并相同区域的动态背景，不延迟首次采样和布局变化。
+                if crate::frame_pacing::decorations_reduced() && self.glass.is_some()
+                    && self.last_glass.is_some_and(|(at, pos, w, h)| {
+                        (pos, w, h) == (self.pos, sf.w, sf.h) && at.elapsed().as_millis() < 110
+                    }) { return None; }
                 let mut pm = self.feed.frame(self.hwnd,self.pos,sf.w,sf.h,self.under.as_ref())?;
                 // Keep the last complete glass until its replacement succeeds.
                 gfx::blur(&mut pm,gfx::frost(17.)*self.dpi);
-                self.glass = Some(Self::glass_body(&pm,sf.w,sf.h,self.content.width()-2.*MARGIN,self.glass_h,self.dpi)?);
+                self.glass = Some(Self::panel_background(self.island_style,Some(&pm),sf.w,sf.h,self.content.width()-2.*MARGIN,self.glass_h,self.dpi)?);
+                self.last_glass = Some((std::time::Instant::now(), self.pos, sf.w, sf.h));
+                // 缓存的开场前景依然有效，下一次合成直接使用新玻璃。
+                if self.anim_timer { return None; }
             }
-            FlyEv::Tick => self.content.tick(),
+            FlyEv::Restored => {}
+            FlyEv::Tick => {
+                if self.stage && (!self.caret_armed || self.anim_timer) { return None; }
+                self.content.tick();
+            }
             FlyEv::Data => self.content.data(),
         }
         if editing && !self.content.editing_apps(){
@@ -1283,18 +1903,38 @@ impl Flyout {
             }
             cmd => return Some(cmd),
         }
-        self.render();
+        if coalesce {
+            self.request_frame();
+        } else {
+            self.render();
+        }
         None
     }
 
+    /// 已在队列里的输入只更新目标值。打开中的面板从当前透明度接续，不重启动画。
+    fn request_frame(&mut self) {
+        if let Some(fx)=&mut self.island_fx{fx.invalidate_content();}
+        if !self.anim_timer { self.frame_clock.idle(); }
+        self.opening_layer = None;
+        self.anim_timer = true;
+    }
+
     pub fn render(&mut self) {
+        if self.island_fx.is_some(){self.render_island(false);return}
         // A minimized window panel is not drawn: UpdateLayeredWindow with a position puts it back on screen while
         // Windows still has it minimized, a picture that takes no clicks (Settings "froze" after the yellow
         // light, #33). Back from minimized, WM_SIZE (SIZE_RESTORED) draws it again.
         if unsafe { IsIconic(self.hwnd).as_bool() } {
+            if matches!(self.kind,crate::menubar::Extra::Island|crate::menubar::Extra::IslandWindow) {
+                crate::island::accessibility::remove(self.hwnd);
+            }
             self.anim_timer = false; // and no frames for it meanwhile
+            self.frame_clock.idle();
             return;
         }
+        if !self.anim_timer { self.frame_clock.idle(); }
+        // 由此次实际绘制的进度决定是否还需要终态帧，避免耗时绘制刚好跨过截止时间。
+        self.anim_timer = false;
         let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
         self.stage = self.content.stage(sw as f32 / self.dpi, sh as f32 / self.dpi);
         if self.stage {
@@ -1302,48 +1942,113 @@ impl Flyout {
         } else {
             self.render_panel();
         }
+        if matches!(self.kind,crate::menubar::Extra::Island|crate::menubar::Extra::IslandWindow) {
+            if let Some(clip)=self.island_zone() {
+                let (s,x,y)=self.view;
+                let origin=(self.pos.0+(x*s).round() as i32,self.pos.1+(y*s).round() as i32);
+                self.content.accessibility(self.hwnd,&self.spots,origin,s,clip);
+            }
+        }
         self.keep_ticking();
     }
 
-    /// Whether the open zoom or the content is moving: then the main loop ticks this flyout once per screen
-    /// refresh (`animating`, `anim_tick`). A 15 ms timer used to: it runs at 64 Hz, which skips a few steps a
-    /// second on a 60 Hz screen and is under half the frames at 144 Hz.
+    /// 有指针光效的面板即使悬停对象不变也需要更新光照。
     fn pointer_light(&self)->bool {
         use crate::menubar::Extra;
+        if self.island_fx.is_some(){
+            return self.island_style.is_some_and(PanelStyle::uses_backdrop)
+                && gfx::material()[4]!=0;
+        }
         matches!(self.kind,Extra::ControlCenter|Extra::Battery|Extra::Wifi|Extra::Calendar|Extra::Ai|Extra::Tray)
     }
 
     fn keep_ticking(&mut self) {
-        let dur = if self.stage { STAGE_IN_MS } else if self.content.glass().is_some() { GLASS_IN_MS } else { PANEL_IN_MS };
-        let opening = motion() && self.content.motion() && !self.full && self.born.elapsed().as_secs_f32() * 1000.0 < dur + 40.0; // one frame past the end, so the last one is whole
-        self.anim_timer = opening || self.content.animating();
+        self.anim_timer |= self.content.animating();
+        if !self.stage { return; }
+        // 动画帧中已经会绘制光标。停稳后才预约下一次闪烁，失焦时没有空轮询。
+        let period = if self.anim_timer { 0 } else { self.content.period_ms() };
+        if period != 0 {
+            self.caret_armed = unsafe { SetTimer(self.hwnd, TIMER_TICK, period, None) != 0 };
+        } else if self.caret_armed {
+            unsafe { let _ = KillTimer(self.hwnd, TIMER_TICK); }
+            self.caret_armed = false;
+        }
     }
 
     pub fn animating(&self) -> bool {
         self.anim_timer
     }
 
-    /// One animation frame, from the main loop (called once per refresh). At most every 10 ms: every refresh at
-    /// 60 Hz, every other one at 144-165 Hz, still in step with the screen but half the drawing.
+    /// 开场合成和内容的动画可能同时发生，按最早的结束时刻唤醒。
+    fn frame_deadline(&self, frames: &crate::frame_pacing::Frames) -> Option<std::time::Instant> {
+        if let Some(fx)=self.island_fx.as_ref(){
+            return fx.deadline().into_iter().chain(self.content.animation_deadline()).min();
+        }
+        let opening_ms = if self.stage { STAGE_IN_MS }
+            else if self.content.glass().is_some() { GLASS_IN_MS }
+            else { PANEL_IN_MS };
+        let opening_end = self.born + std::time::Duration::from_secs_f32(opening_ms / 1000.);
+        let mut deadline = self.content.animation_deadline();
+        if self.opening_layer.is_some() || opening_end > std::time::Instant::now()
+            || frames.crosses(opening_end, self.hwnd) {
+            deadline = Some(deadline.map_or(opening_end, |end| end.min(opening_end)));
+        }
+        deadline
+    }
+
+    /// 先消费本轮到期的画面，再安排可能由本帧触发的下一段动画（例如滑动结束后的吸附）。
+    pub fn advance_if_due(&mut self, frames: &mut crate::frame_pacing::Frames) {
+        if !self.anim_timer { return; }
+        let due = match self.frame_deadline(frames) {
+            Some(end) => frames.due_by(self.hwnd, end),
+            None => frames.due(self.hwnd),
+        };
+        if due {
+            self.anim_tick();
+            if self.anim_timer {
+                if let Some(at) = self.frame_deadline(frames) {
+                    frames.wake_by(at);
+                }
+            }
+        }
+    }
+
+    /// App 已按所属显示器和帧率上限调度，面板不再叠加固定 10 ms 的门槛。
     pub fn anim_tick(&mut self) {
-        if self.last_anim.elapsed() < std::time::Duration::from_millis(10) {
+        self.anim_tick_at(std::time::Instant::now());
+    }
+
+    fn anim_tick_at(&mut self, now: std::time::Instant) {
+        if !self.anim_timer { return; }
+        if self.island_fx.is_some(){
+            self.content.animation_frame();
+            self.render_island(true);
+            return
+        }
+        let cached = self.opening_layer.is_some() && self.glass.is_some() && self.surface.is_some();
+        if cached && unsafe { IsIconic(self.hwnd).as_bool() } {
+            self.anim_timer = false;
+            self.frame_clock.idle();
             return;
         }
-        self.last_anim = std::time::Instant::now();
+        let started = crate::frame_stats::now_us();
         // Animation frames must not launch radio, battery or media queries.
         // Their real WM_TIMER and data notifications still go through handle().
         if let (Some(layer),Some(glass),Some(sf))=(&self.opening_layer,&self.glass,&mut self.surface) {
-            let t=(self.born.elapsed().as_secs_f32()*1000./PANEL_IN_MS).min(1.);
-            compose_panel(sf,glass,layer,self.dpi,t);
+            let t = if motion() && self.content.motion() {
+                (now.saturating_duration_since(self.born).as_secs_f32() * 1000. / PANEL_IN_MS).min(1.)
+            } else {
+                1.
+            };
+            compose_panel(sf,glass,layer,self.dpi,t,self.island_style.is_some());
             sf.present(self.hwnd,self.pos.0,self.pos.1);
             if t>=1. {self.opening_layer=None; self.anim_timer=self.content.animating();}
-            return;
-        }
-        if self.pointer_light() {
-            self.render();
         } else {
-            let _ = self.handle(FlyEv::Tick);
+            self.content.animation_frame();
+            self.render();
         }
+        crate::frame_stats::since("flyout_work", 0, started);
+        self.frame_clock.tick("flyout_tick_gap", 0);
     }
 
     /// Full screen over the blurred wallpaper, no panel; zooms down and fades in when it opens.
@@ -1355,27 +2060,22 @@ impl Flyout {
         let t = if motion() && self.content.motion() { (self.born.elapsed().as_secs_f32() * 1000.0 / STAGE_IN_MS).min(1.0) } else { 1.0 };
         let e = crate::gfx::reveal(t);
         let back = stage_backdrop(pw, ph);
-        if self.stage_pm.as_ref().is_none_or(|p| p.width() != pw || p.height() != ph) {
-            self.stage_pm = Pixmap::new(pw, ph);
-        }
-        let Some(frame) = self.stage_pm.as_mut() else { return };
-        frame.data_mut().copy_from_slice(back.data());
-        // the icons settle from slightly larger, as on macOS: scale about the screen's centre
-        let z = 1.0 + 0.08 * (1.0 - e);
-        let (ox, oy) = (sw as f32 / 2.0 * (1.0 - z) / (s * z), sh as f32 / 2.0 * (1.0 - z) / (s * z));
-        let mut spots = Vec::new();
-        {
-            let mut ui = Ui { pm: frame, s: s * z, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: sw as f32 / s, fs: s, still: e >= 1.0 };
-            self.content.draw(&mut ui);
-        }
-        self.spots = spots;
-        self.view = (s, 0.0, 0.0);
-        self.pos = (0, 0);
         if self.surface.as_ref().is_none_or(|sf| sf.w != pw || sf.h != ph) {
             self.surface = Surface::new(pw, ph);
         }
         let Some(sf) = self.surface.as_mut() else { return };
-        sf.bytes().copy_from_slice(frame.data());
+        sf.bytes().copy_from_slice(back.data());
+        // the icons settle from slightly larger, as on macOS: scale about the screen's centre
+        let z = 1.0 + 0.08 * (1.0 - e);
+        let (ox, oy) = (sw as f32 / 2.0 * (1.0 - z) / (s * z), sh as f32 / 2.0 * (1.0 - z) / (s * z));
+        self.spots.clear();
+        self.anim_timer = t < 1.;
+        {
+            let mut ui = Ui { pm: sf.pixmap(), s: s * z, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut self.spots, w: sw as f32 / s, fs: s, still: e >= 1.0 };
+            self.content.draw(&mut ui);
+        }
+        self.view = (s * z, ox, oy);
+        self.pos = (0, 0);
         sf.present_alpha(self.hwnd, 0, 0, (e * 255.0).round().clamp(1.0, 255.0) as u8);
     }
 
@@ -1416,6 +2116,40 @@ impl Flyout {
         Some(pm)
     }
 
+    /// 岛与原有弹层共用开合动画。经典面板不采集屏幕；磨砂仅显示模糊底图，液态玻璃沿用透镜。
+    fn panel_background(style:Option<PanelStyle>,under:Option<&Pixmap>,pw:u32,ph:u32,w:f32,h:f32,s:f32)->Option<Pixmap>{
+        let Some(style)=style else{return Self::glass_body(under?,pw,ph,w,h,s)};
+        let radius=if style.material==Material::Liquid{GLASS_R}else{17.}*s;
+        let (x,y,width,height)=(MARGIN*s,MARGIN*s,w*s,h*s);
+        let shape=gfx::rrect(x,y,width,height,radius)?;
+        let mut pm=Pixmap::new(pw,ph)?;
+        let mut pen=Paint{anti_alias:true,..Default::default()};
+        let (r,g,b,a)=style.fill;
+        if let (Material::Liquid,Some(background))=(style.material,under){
+            pm=Self::glass_body(background,pw,ph,w,h,s)?;
+            if style.light{
+                pen.set_color(rgba((r,g,b,226)));
+                pm.fill_path(&shape,&pen,FillRule::Winding,Transform::identity(),None);
+            }
+        }else{
+            if let Some((shadow,dx,dy))=gfx::rrect_shadow(x,y+5.*s,width,height,radius,12.*s,(0,0,0,115)){
+                gfx::blit_over(&mut pm.as_mut(),&shadow,dx.round() as i32,dy.round() as i32);
+            }
+            let mut opacity=a;
+            if let (Material::Frosted,Some(background))=(style.material,under){
+                let mut mask=tiny_skia::Mask::new(pw,ph)?;
+                mask.fill_path(&shape,FillRule::Winding,true,Transform::identity());
+                pm.draw_pixmap(0,0,background.as_ref(),&PixmapPaint::default(),Transform::identity(),Some(&mask));
+                opacity=if style.light{217}else{202};
+            }
+            pen.set_color(rgba((r,g,b,opacity)));
+            pm.fill_path(&shape,&pen,FillRule::Winding,Transform::identity(),None);
+        }
+        pen.set_color(if style.light{Color::from_rgba8(0,0,0,48)}else{rgba(white(39))});
+        pm.stroke_path(&shape,&pen,&Stroke{width:s.max(1.),..Default::default()},Transform::identity(),None);
+        Some(pm)
+    }
+
     fn render_glass(&mut self, ch: f32) {
         let w = self.content.width() - 2.0 * MARGIN;
         let (padx, pady) = self.content.padding();
@@ -1452,36 +2186,43 @@ impl Flyout {
             }
         }
         let Some(base) = self.glass.as_ref() else { return };
-        let mut pm = base.clone();
-        let (ox, oy) = (MARGIN + padx, MARGIN + pady);
-        let mut spots = Vec::new();
-        let t = if motion() && self.content.motion() { self.born.elapsed().as_secs_f32() } else { 1.0 };
-        let opening = t * 1000.0 < GLASS_IN_MS;
-        {
-            let mut ui = Ui { pm: &mut pm, s, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: w - 2.0 * padx, fs: s, still: true };
-            self.content.draw(&mut ui);
-        }
-        self.spots = spots;
-        self.view = (s, ox, oy);
-        self.content.placed(&self.spots, (x + (ox * s) as i32, y + (oy * s) as i32), s);
-        if opening {
-            let u = crate::gfx::reveal(t * 1000.0 / GLASS_IN_MS);
-            let z = 0.935 + 0.065 * u;
-            let a = crate::gfx::reveal(t / 0.16);
-            if let Some(mut out) = Pixmap::new(pw, ph) {
-                let (ax, ay) = (pw as f32 / 2.0, (MARGIN + panel_h / 2.0) * s);
-                let paint = PixmapPaint { opacity: a, quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
-                out.draw_pixmap(0, 0, pm.as_ref(), &paint, Transform::from_row(z, 0.0, 0.0, z, ax - ax * z, ay - ay * z), None);
-                pm = out;
-            }
-        }
         if self.surface.as_ref().is_none_or(|sf| sf.w != pw || sf.h != ph) {
             self.surface = Surface::new(pw, ph);
         }
-        if let Some(sf) = self.surface.as_mut() {
-            sf.bytes().copy_from_slice(pm.data());
-            sf.present(self.hwnd, x, y);
+        let Some(sf) = self.surface.as_mut() else { return };
+        let (ox, oy) = (MARGIN + padx, MARGIN + pady);
+        let t = if motion() && self.content.motion() { self.born.elapsed().as_secs_f32() } else { 1.0 };
+        let opening = t * 1000.0 < GLASS_IN_MS;
+        self.anim_timer = opening;
+        // 搜索结果滚动时直接在窗口画布叠加。仅缩放阶段需要未缩放的完整输入层。
+        let mut source = opening.then(|| base.clone());
+        self.spots.clear();
+        {
+            let pm = if let Some(input) = source.as_mut() {
+                input.as_mut()
+            } else {
+                sf.bytes().copy_from_slice(base.data());
+                sf.pixmap()
+            };
+            let mut ui = Ui { pm, s, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut self.spots, w: w - 2.0 * padx, fs: s, still: true };
+            self.content.draw(&mut ui);
         }
+        self.view = (s, ox, oy);
+        if let Some(input) = source {
+            let u = crate::gfx::reveal(t * 1000.0 / GLASS_IN_MS);
+            let z = 0.935 + 0.065 * u;
+            let a = crate::gfx::reveal(t / 0.16);
+            let (ax, ay) = (pw as f32 / 2.0, (MARGIN + panel_h / 2.0) * s);
+            let (dx, dy) = (ax - ax * z, ay - ay * z);
+            let paint = PixmapPaint { opacity: a, quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
+            let mut output = sf.pixmap();
+            output.fill(Color::TRANSPARENT);
+            output.draw_pixmap(0, 0, input.as_ref(), &paint, Transform::from_row(z, 0.0, 0.0, z, dx, dy), None);
+            self.view = (s * z, ox + dx / (s * z), oy + dy / (s * z));
+        }
+        let (scale, left, top) = self.view;
+        self.content.placed(&self.spots, (x + (left * scale) as i32, y + (top * scale) as i32), scale);
+        sf.present(self.hwnd, x, y);
     }
 
     fn render_panel(&mut self) {
@@ -1500,10 +2241,24 @@ impl Flyout {
         self.opening_layer=None;
         use crate::menubar::Extra;
         let control=!self.kind.centred();
+        let style=self.content.island_style();
+        if style!=self.island_style {
+            let was_glass=self.island_style.is_some_and(PanelStyle::uses_backdrop);
+            self.island_style=style;
+            self.glass=None;
+            if !style.is_some_and(PanelStyle::uses_backdrop){
+                self.under=None;
+                self.feed=Default::default();
+                unsafe{let _=KillTimer(self.hwnd,crate::backdrop::PANEL_TIMER);}
+            }else if !was_glass && self.surface.is_some(){
+                // 当前面板已在桌面上，不能将自身再次拍进背景。
+                crate::backdrop::PanelFeed::arm(self.hwnd);
+            }
+        }
         // Start at the visible height. A longer device list or session history
         // falls back to the original bound, with fresh hit regions.
         let hint=match self.kind {
-            Extra::Calendar=>420.,Extra::ControlCenter=>490.,Extra::Ai=>624.,_=>max_h+2.*MARGIN,
+            Extra::Calendar=>420.,Extra::ControlCenter=>490.,Extra::Ai=>624.,Extra::Island=>430.,_=>max_h+2.*MARGIN,
         };
         let mut rows=self.surface.as_ref().filter(|_|control).map_or((hint*s).ceil() as u32,|sf|sf.h).min(ph_max);
         let (foreground,ch,mut spots)=if let Some(h)=self.content.fixed_height(){
@@ -1511,7 +2266,7 @@ impl Flyout {
         }else{loop {
             let Some(mut scratch)=Pixmap::new(pw,rows) else {return};
             let mut hits=Vec::new();
-            let mut ui=Ui{pm:&mut scratch,s,ox,oy,mouse:self.mouse,pressed:self.press,spots:&mut hits,w:cw,fs:s,still:true};
+            let mut ui=Ui{pm: scratch.as_mut(),s,ox,oy,mouse:self.mouse,pressed:self.press,spots:&mut hits,w:cw,fs:s,still:true};
             let ch=self.content.draw(&mut ui);
             if self.pointer_light() {ui.panel_light(padx,pady,ch);}
             if rows<ph_max && ((ch+2.*oy)*s).ceil() as u32>rows {
@@ -1522,28 +2277,49 @@ impl Flyout {
         }};
         // no taller than the room left between its top and the bottom of the work area (above the dock): at
         // 1080p and 150% the screen is 720 DIPs, so Settings is cut there and scrolls (issue #7)
-        let top_y = self.moved.map_or(self.top_px - (7.0 * s) as i32, |m| m.1);
-        let room = (self.notice_area.map_or_else(work_bottom_px,|r|r.bottom) - top_y) as f32 / s - 2.0 * MARGIN;
-        let panel_h = (ch + 2.0 * pady).min(max_h).min(room.max(160.0));
+        let requested_y = self.moved.map_or(self.top_px - (7.0 * s) as i32, |m| m.1);
+        let (top_y,room)=if let Some(area)=self.notice_area.filter(|_|self.kind==Extra::IslandWindow){
+            island_room(area,requested_y,s)
+        }else{
+            let available=(self.notice_area.map_or_else(work_bottom_px,|r|r.bottom)-requested_y) as f32/s-2.*MARGIN;
+            (requested_y,available.max(160.))
+        };
+        let panel_h = if self.full && self.kind == Extra::Settings {
+            // 全屏没有滚动区。按真实内容高度适配，勿沿用小窗中已被裁短的可见高度。
+            ch + 2. * pady
+        } else { (ch + 2.0 * pady).min(max_h).min(room) };
         self.overflow = if self.full { 0.0 } else { (ch + 2.0 * pady - panel_h).max(0.0) };
         self.scroll = self.scroll.clamp(0.0, self.overflow);
+        if self.full {
+            return self.render_full(w, panel_h, padx, pady);
+        }
         let total_h = ((panel_h + 2.0 * MARGIN) * s).ceil() as u32;
         // right-align under the anchor, inside the screen
         let win_w = pw as i32;
-        let x = if self.kind.centred() {
+        let x = if self.kind==Extra::Island {
+            self.right_px-win_w/2
+        } else if self.kind.centred() {
             (self.screen_w_px - win_w) / 2 // a window of its own, not under a menu bar item
         } else {
             self.right_px + (MARGIN * s) as i32 - win_w
         };
         let x = x.min(self.screen_w_px - win_w - (4.0 * s) as i32).max((8.0 * s) as i32);
-        let x=self.notice_area.map_or(x,|r|if self.kind==Extra::Settings {
+        let x=self.notice_area.map_or(x,|r|if self.kind.is_window() {
             r.left+((r.right-r.left-win_w)/2).max(0)
         }else{(r.right-win_w-(4.*s) as i32).max(r.left)});
         let y = if self.from_dock {let r=self.notice_area.unwrap();(r.bottom-total_h as i32).max(r.top)}else{self.top_px - (7.0 * s) as i32};
-        let (x, y) = self.moved.unwrap_or((x, y));
+        let (mut x,mut y) = self.moved.unwrap_or((x, y));
+        // 记忆的屏幕坐标可能来自已拔出的副屏。宽度切换及再次打开都保证标题栏可见。
+        if self.kind==Extra::IslandWindow {
+            if let Some(area)=self.notice_area{
+                x=x.min(area.right-win_w).max(area.left);
+                y=top_y.min(area.bottom-total_h as i32).max(area.top);
+                if self.moved.is_some(){self.moved=Some((x,y));}
+            }
+        }
         // Capture once before showing the panel. Reuse this strip on subpages
         // so resizing never feeds a copy of the visible panel into its own lens.
-        if control && self.under.is_none() && self.surface.is_none() {
+        if control && style.is_none_or(PanelStyle::uses_backdrop) && self.under.is_none() && self.surface.is_none() {
             let max_px = ((room.max(160.).min(if matches!(self.kind,Extra::Ai|Extra::Wifi|Extra::Notifications) {1000.} else {680.})+2.*MARGIN)*s).ceil() as u32;
             let seed_h=match self.kind {
                 Extra::Calendar=>total_h,
@@ -1556,13 +2332,14 @@ impl Flyout {
         }
         if control && (self.glass.is_none() || self.glass_h != panel_h) {
             self.glass=None;
-            self.glass=self.under.as_ref().and_then(|bg|{
+            let blurred=self.under.as_ref().and_then(|bg|{
                 let mut pm=Pixmap::new(pw,total_h)?;
                 pm.fill(Color::from_rgba8(48,48,52,255));
                 gfx::blit_over(&mut pm.as_mut(),bg,0,0);
                 gfx::blur(&mut pm,gfx::frost(17.)*s);
-                Self::glass_body(&pm,pw,total_h,w,panel_h,s)
+                Some(pm)
             });
+            self.glass=Self::panel_background(style,blurred.as_ref(),pw,total_h,w,panel_h,s);
             if self.kind==Extra::Calendar && !crate::backdrop::PANEL_LIVE.load(std::sync::atomic::Ordering::Relaxed) && self.glass.is_some() {self.under=None;}
             self.glass_h = panel_h;
             if self.surface.is_none() { self.born = std::time::Instant::now()-std::time::Duration::from_secs_f32(self.resume_ms/1000.); }
@@ -1578,9 +2355,10 @@ impl Flyout {
                     self.pos=(x,y);
                     self.view=(s,ox,oy);
                     self.content.placed(&self.spots,(x+(ox*s) as i32,y+(oy*s) as i32),s);
-                    let t=if motion() && self.moved.is_none() {(self.born.elapsed().as_secs_f32()*1000./PANEL_IN_MS).min(1.)} else {1.};
-                    compose_panel(sf,glass,layer,s,t);
+                    let t=if motion() && self.content.motion() && self.moved.is_none() {(self.born.elapsed().as_secs_f32()*1000./PANEL_IN_MS).min(1.)} else {1.};
+                    compose_panel(sf,glass,layer,s,t,style.is_some());
                     sf.present(self.hwnd,x,y);
+                    self.anim_timer = t < 1.;
                     if t<1. && !self.content.animating() {self.opening_layer=foreground;}
                     return;
                 }
@@ -1611,14 +2389,11 @@ impl Flyout {
                 pm.stroke_path(&p, &paint, &Stroke { width: s, ..Default::default() }, Transform::identity(), None);
             }
         }
-        if self.full {
-            return self.render_full(w, panel_h, padx, pady);
-        }
         let oy = oy - self.scroll;
         let foreground=foreground.filter(|_|self.overflow==0.);
         if foreground.is_none() {
             spots.clear();
-            let mut ui = Ui { pm: &mut pm, s, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: cw, fs: s, still: true };
+            let mut ui = Ui { pm: pm.as_mut(), s, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: cw, fs: s, still: true };
             if self.overflow > 0.0 {
                 // clipped to the panel, its edges fading where more is to scroll to
                 let (sc, ov) = (self.scroll, self.overflow);
@@ -1642,11 +2417,12 @@ impl Flyout {
             self.surface = Surface::new(pw, total_h);
         }
         // opening: fade in and grow from 96% towards the menu bar item (or the middle, for centred panels)
-        let t = if motion() && self.moved.is_none() { (self.born.elapsed().as_secs_f32() * 1000.0 / PANEL_IN_MS).min(1.0) } else { 1.0 };
+        let t = if motion() && self.content.motion() && self.moved.is_none() { (self.born.elapsed().as_secs_f32() * 1000.0 / PANEL_IN_MS).min(1.0) } else { 1.0 };
+        self.anim_timer = t < 1.;
         if t < 1.0 {
             let e = crate::gfx::reveal(t);
             let z = 0.96 + 0.04 * e;
-            let ax = if self.kind.centred() { pw as f32 / 2.0 } else { pw as f32 - MARGIN * s };
+            let ax = if self.kind.centred() || self.kind==Extra::Island { pw as f32 / 2.0 } else { pw as f32 - MARGIN * s };
             let ay = if self.kind.centred() { total_h as f32 / 2.0 } else { MARGIN * s };
             if let Some(mut out) = Pixmap::new(pw, total_h) {
                 let paint = PixmapPaint { opacity: e, quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
@@ -1670,30 +2446,27 @@ impl Flyout {
     /// Full screen: an opaque backdrop over the whole monitor, the panel's content scaled up in its middle.
     fn render_full(&mut self, w: f32, panel_h: f32, padx: f32, pady: f32) {
         let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
-        let Some(mut pm) = Pixmap::new(sw as u32, sh as u32) else { return };
-        pm.fill(Color::from_rgba8(0x1C, 0x1C, 0x1E, 0xFF));
-        let s0 = self.dpi;
-        let z = ((sh as f32 * 0.9) / (panel_h * s0)).min((sw as f32 * 0.9) / (w * s0)).clamp(1.0, 1.6);
-        let s = s0 * z;
-        let ox = (sw as f32 / s - w) / 2.0 + padx;
-        let oy = (sh as f32 / s - panel_h) / 2.0 + pady;
-        let mut spots = Vec::new();
-        {
-            let cw = w - 2.0 * padx;
-            let mut ui = Ui { pm: &mut pm, s, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut spots, w: cw, fs: s, still: true };
-            self.content.draw(&mut ui);
-        }
-        self.spots = spots;
-        self.view = (s, ox, oy);
-        self.pos = (0, 0);
         let (pw, ph) = (sw as u32, sh as u32);
         if self.surface.as_ref().is_none_or(|sf| sf.w != pw || sf.h != ph) {
             self.surface = Surface::new(pw, ph);
         }
-        if let Some(sf) = self.surface.as_mut() {
-            sf.bytes().copy_from_slice(pm.data());
-            sf.present(self.hwnd, 0, 0);
+        let Some(sf) = self.surface.as_mut() else { return };
+        sf.pixmap().fill(Color::from_rgba8(0x1C, 0x1C, 0x1E, 0xFF));
+        let s0 = self.dpi;
+        let fit = fullscreen_scale(sw, sh, w, panel_h, s0);
+        let s = if self.kind == crate::menubar::Extra::Settings { fit } else { fit.max(s0) };
+        let ox = (sw as f32 / s - w) / 2.0 + padx;
+        let oy = (sh as f32 / s - panel_h) / 2.0 + pady;
+        self.spots.clear();
+        {
+            let cw = w - 2.0 * padx;
+            let mut ui = Ui { pm: sf.pixmap(), s, ox, oy, mouse: self.mouse, pressed: self.press, spots: &mut self.spots, w: cw, fs: s, still: true };
+            self.content.draw(&mut ui);
         }
+        self.view = (s, ox, oy);
+        self.pos = (0, 0);
+        self.content.placed(&self.spots, ((ox * s).round() as i32, (oy * s).round() as i32), s);
+        sf.present(self.hwnd, 0, 0);
     }
 }
 
@@ -1705,7 +2478,7 @@ pub fn snapshot_stage(content: &mut dyn Content, w: f32, h: f32, s: f32) -> (u32
     let back = stage_backdrop(pw, ph);
     let mut pm = (*back).clone();
     let mut spots = Vec::new();
-    let mut ui = Ui { pm: &mut pm, s, ox: 0.0, oy: 0.0, mouse: None, pressed: None, spots: &mut spots, w, fs: s, still: true };
+    let mut ui = Ui { pm: pm.as_mut(), s, ox: 0.0, oy: 0.0, mouse: None, pressed: None, spots: &mut spots, w, fs: s, still: true };
     content.draw(&mut ui);
     (pw, ph, pm.data().to_vec())
 }
@@ -1721,7 +2494,7 @@ pub fn snapshot_glass(content: &mut dyn Content, s: f32) -> (u32, u32, Vec<u8>) 
     let (x, y) = ((sw - pw as i32) / 2, (sh - ph as i32) / 2);
     let mut pm = Flyout::build_glass(x, y, pw, ph, w, panel_h, s).unwrap();
     let mut spots = Vec::new();
-    let mut ui = Ui { pm: &mut pm, s, ox: MARGIN + padx, oy: MARGIN + pady, mouse: None, pressed: None, spots: &mut spots, w: w - 2.0 * padx, fs: s, still: true };
+    let mut ui = Ui { pm: pm.as_mut(), s, ox: MARGIN + padx, oy: MARGIN + pady, mouse: None, pressed: None, spots: &mut spots, w: w - 2.0 * padx, fs: s, still: true };
     content.draw(&mut ui);
     // on a mid-grey so the shadow and the rim show
     let mut out = Pixmap::new(pw, ph).unwrap();
@@ -1742,7 +2515,7 @@ pub fn pointer_preview(content:&mut dyn Content,s:f32,mouse:Option<(f32,f32)>,pr
     let pw = (content.width()*s).ceil() as u32;
     let mut layer=Pixmap::new(pw,(800.*s) as u32).unwrap();
     let mut spots=Vec::new();
-    let mut ui=Ui{pm:&mut layer,s,ox:MARGIN+px,oy:MARGIN+py,
+    let mut ui=Ui{pm: layer.as_mut(),s,ox:MARGIN+px,oy:MARGIN+py,
         mouse,pressed,spots:&mut spots,w:w-2.*px,fs:s,still:true};
     let ch=content.draw(&mut ui);
     ui.panel_light(px,py,ch);
@@ -1756,7 +2529,7 @@ pub fn pointer_preview(content:&mut dyn Content,s:f32,mouse:Option<(f32,f32)>,pr
         let blue=(1.-((x-0.14).powi(2)+(y-0.57).powi(2))*2.).max(0.).powi(2);
         p.copy_from_slice(&[(43.+92.*glow+85.*blue) as u8,(26.+39.*glow+47.*blue) as u8,(21.+68.*glow+8.*blue) as u8,255]);
     }
-    let mut pm=Flyout::glass_body(&bg,pw,ph,w,h,s).unwrap();
+    let mut pm=Flyout::panel_background(content.island_style(),Some(&bg),pw,ph,w,h,s).unwrap();
     gfx::blit_over(&mut pm.as_mut(),&layer,0,0);
     (pm,spots)
 }
@@ -1771,20 +2544,31 @@ pub fn snapshot(content: &mut dyn Content, s: f32) -> (u32, u32, Vec<u8>) {
     let mut spots = Vec::new();
     let mut scratch = Pixmap::new(pw, (1200.0 * s) as u32).unwrap();
     let ch = {
-        let mut ui = Ui { pm: &mut scratch, s, ox: MARGIN + padx, oy: MARGIN + pady, mouse: None, pressed: None, spots: &mut spots, w: cw, fs: s, still: true };
+        let mut ui = Ui { pm: scratch.as_mut(), s, ox: MARGIN + padx, oy: MARGIN + pady, mouse: None, pressed: None, spots: &mut spots, w: cw, fs: s, still: true };
         content.draw(&mut ui)
     };
     let panel_h = ch + 2.0 * pady;
     let ph = ((panel_h + 2.0 * MARGIN) * s).ceil() as u32;
     let mut pm = Pixmap::new(pw, ph).unwrap();
     pm.fill(Color::from_rgba8(0x40, 0x30, 0x28, 255));
-    if let Some(path) = gfx::rrect(MARGIN * s, MARGIN * s, w * s, panel_h * s, 16.0 * s) {
+    if let Some(style)=content.island_style(){
+        // 只用合成色块作为测试背景，不能采集正在运行的桌面或其他应用内容。
+        let mut background=pm.clone();
+        for (i,pixel) in background.data_mut().chunks_exact_mut(4).enumerate(){
+            let u=(i%pw as usize) as f32/pw as f32;
+            let v=(i/pw as usize) as f32/ph as f32;
+            let glow=(1.-((u-0.16).powi(2)+(v-0.43).powi(2))*2.6).max(0.);
+            pixel.copy_from_slice(&[(62.+130.*glow) as u8,(52.+34.*glow) as u8,(38.+56.*v) as u8,255]);
+        }
+        let plate=Flyout::panel_background(Some(style),Some(&background),pw,ph,w,panel_h,s).unwrap();
+        gfx::blit_over(&mut pm.as_mut(),&plate,0,0);
+    }else if let Some(path) = gfx::rrect(MARGIN * s, MARGIN * s, w * s, panel_h * s, 16.0 * s) {
         let mut paint = Paint::default();
         paint.set_color(rgba(content.panel_fill()));
         paint.anti_alias = true;
         pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
     }
-    let mut ui = Ui { pm: &mut pm, s, ox: MARGIN + padx, oy: MARGIN + pady, mouse: None, pressed: None, spots: &mut spots, w: cw, fs: s, still: true };
+    let mut ui = Ui { pm: pm.as_mut(), s, ox: MARGIN + padx, oy: MARGIN + pady, mouse: None, pressed: None, spots: &mut spots, w: cw, fs: s, still: true };
     content.draw(&mut ui);
     (pw, ph, pm.data().to_vec())
 }
@@ -1796,7 +2580,7 @@ fn smooth_labels_measure_the_text_that_is_drawn() {
     for s in [1.0, 1.25, 1.5, 2.0] {
         let mut pm = Pixmap::new(500, 80).unwrap();
         let mut spots = Vec::new();
-        let mut ui = Ui { pm: &mut pm, s, ox: 0.0, oy: 0.0, mouse: None, pressed: None, spots: &mut spots, w: 200.0, fs: s, still: true };
+        let mut ui = Ui { pm: pm.as_mut(), s, ox: 0.0, oy: 0.0, mouse: None, pressed: None, spots: &mut spots, w: 200.0, fs: s, still: true };
         let chip = "开发工具";
         assert_eq!(ui.smooth_label_mid(8.0, 14.0, chip, 14.0, white(255), None), ui.smooth_label_width(chip, 14.0));
         let limit = ui.smooth_label_width("应用 A…", 17.0);

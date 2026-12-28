@@ -2,7 +2,7 @@
 //!
 //! The window keeps its own copy of the config for drawing and sends each change to the app as
 //! `Ev::Settings`; the app writes it into the dock's config (the one that gets saved) and redoes what
-//! depends on it. Menu bar, desktop widgets, the Alt+Tab switcher and the Claude login option are set up at
+//! depends on it. Island-only mode, the menu bar, widgets, Alt+Tab and Claude login are set up at
 //! start, so changing them lights up "Restart MacDock". Close / minimize / full screen are macOS traffic
 //! lights; the title row drags the window.
 
@@ -15,6 +15,8 @@ use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORIN
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{AppendMenuW, CreatePopupMenu, DestroyMenu, SetMenuInfo, TrackPopupMenu, MENUINFO, MIM_MAXHEIGHT, TPM_BOTTOMALIGN, MF_CHECKED, MF_STRING, TPM_NONOTIFY, TPM_RETURNCMD};
 use crate::{push, Ev};
+
+mod animation;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Key {
@@ -54,9 +56,10 @@ pub enum Key {
     HideDelay,
     HideSpeed,
     ReduceMotion,
+    AnimationFps,
+    AdaptiveEffects,
     LiveGlass,
     LaunchBounce,
-    BounceUntilOpened,
     /// index into config::TINTS
     DockTint,
     /// index into config::TINT_COLORS
@@ -84,6 +87,7 @@ pub enum Key {
     MenuBarFullscreen,
     /// Alt+` cycles through an app's windows while the switcher is on
     AltBacktick,
+    IslandOnly,
 }
 
 use crate::dock::quick::editor::{self,Edit,Editor};
@@ -95,6 +99,7 @@ pub enum Change {
     /// every setting in this window back to its default (pinned apps, icons and widget layout stay)
     ResetAll,
     Restart,
+    Quit,
     OpenConfig,
     ImportPins,
     Open,
@@ -160,6 +165,14 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
             c.hide_speed = ((v * 20.0).round() / 20.0).clamp(config::SPEED.0, config::SPEED.1);
             None
         }
+        Key::AnimationFps => {
+            // 这里传实际 FPS，预设和自定义共用同一个配置值，零仅表示跟随显示器。
+            if !(0.0..=u32::MAX as f64).contains(&v) || v.fract() != 0.0 {
+                return false;
+            }
+            return std::mem::replace(&mut c.animation_fps, v as u32) != v as u32;
+        }
+        Key::AdaptiveEffects => Some(&mut c.adaptive_effects),
         Key::InterfaceFont => {
             let fonts = crate::gfx::interface_fonts();
             let face = &fonts[(v.round() as usize).min(fonts.len() - 1)];
@@ -250,6 +263,7 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
         Key::HideTaskbar => Some(&mut c.hide_taskbar),
         Key::DockStatus=>Some(&mut c.dock_status),
         Key::MenuBar => Some(&mut c.menu_bar),
+        Key::IslandOnly => Some(&mut c.island_only),
         Key::Widgets => Some(&mut c.desktop_widgets),
         Key::Switcher => Some(&mut c.app_switcher),
         Key::ThisScreen => Some(&mut c.switcher_this_screen),
@@ -276,7 +290,6 @@ pub fn apply(c: &mut Config, k: Key, v: f64) -> bool {
         Key::ReduceMotion => Some(&mut c.reduce_motion),
         Key::LiveGlass => Some(&mut c.live_glass),
         Key::LaunchBounce => Some(&mut c.launch_bounce),
-        Key::BounceUntilOpened => Some(&mut c.attention_repeat),
     };
     match flag {
         Some(f) => {
@@ -301,8 +314,9 @@ pub fn reset_animations(c: &mut Config) {
     c.hide_delay_ms = d.hide_delay_ms;
     c.hide_speed = d.hide_speed;
     c.reduce_motion = d.reduce_motion;
+    c.animation_fps = d.animation_fps;
+    c.adaptive_effects = d.adaptive_effects;
     c.launch_bounce = d.launch_bounce;
-    c.attention_repeat = d.attention_repeat;
 }
 
 /// The settings in this window whose value differs from the default, with the default value.
@@ -332,15 +346,16 @@ pub fn defaults_differing(c: &Config) -> Vec<(Key, f64)> {
 
 /// Set up once at start: a change only takes effect after a restart.
 fn needs_restart(k: Key) -> bool {
-    matches!(k, Key::MenuBar | Key::Widgets | Key::Switcher | Key::ClaudeOAuth)
+    matches!(k, Key::MenuBar | Key::Widgets | Key::Switcher | Key::ClaudeOAuth | Key::IslandOnly)
 }
 
 /// The restart-only settings, in the order `Settings::started` keeps them.
-fn restart_state(c: &Config) -> [bool; 4] {
-    [c.menu_bar, c.desktop_widgets, c.app_switcher, c.claude_usage_oauth]
+fn restart_state(c: &Config) -> [bool; 5] {
+    [c.menu_bar, c.desktop_widgets, c.app_switcher, c.claude_usage_oauth, c.island_only]
 }
 
 enum Row {
+    Island,
     Quick(u32),
     Dropdown(Key),
     /// label on the left, a popup menu of these options on the right
@@ -356,6 +371,8 @@ enum Row {
 }
 
 const ID_CHECK: u32 = 116;
+const ID_ISLAND:u32=9103;
+const ID_ISLAND_QUIT: u32 = 9104;
 const ID_RESTART: u32 = 100;
 const ID_RESET_ALL: u32 = 103;
 const ID_OVERVIEW:u32=105;
@@ -374,6 +391,7 @@ const COL_GAP: f32 = 30.0;
 const SWITCH_H: f32 = 31.0;
 const SLIDER_H: f32 = 56.0;
 const CHOICE_H: f32 = 44.0;
+const DROPDOWN_W: f32 = 132.0;
 const GROUP_R: f32 = 16.0;
 const INSET: f32 = 16.0;
 /// the title row, which drags the window
@@ -381,6 +399,7 @@ const TITLE_H: f32 = 22.0;
 
 /// Navigation order and localized titles.
 const PANES: [&str;6]=["Dock","Menu Bar","Desktop","General","Liquid Glass","Dock shortcuts"];
+const GENERAL: usize = 3;
 const ID_PANE: u32 = 120; // 120 + page
 const SIDE_W: f32 = 170.0;
 /// Reserve enough space for the Dock controls at the same window height.
@@ -436,6 +455,11 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
                     else {"If space is limited, right-click a Dock icon for the system menu."}));
             }
             v.push(("Status area",bar));
+            v.push(("Dynamic Island", vec![
+                S(IslandOnly, "Dynamic Island only"),
+                Row::Note("Hide the Dock and menu bar. Keep the Windows taskbar and your saved settings. Run macdock.exe again to reopen settings."),
+                Row::Island,
+            ]));
             if c.menu_bar {
                 let mut ai=vec![S(AiUsage,"AI usage in the menu bar")];
                 if c.ai_usage {
@@ -466,7 +490,12 @@ fn pane_groups(p: usize, c: &Config) -> Vec<(&'static str, Vec<Row>)> {
             v.push(("",OPTICS.into_iter().zip(["Transparency","Background blur","Refraction","Edge highlights","Pointer light"]).map(|(k,label)|Row::Slider(k,label,0.,100.)).collect()));
         }
         _ => {
-            v.push(("",vec![Row::Dropdown(Language), S(UpdateCheck,"Automatically check GitHub for updates")]));
+            v.push(("",vec![
+                Row::Dropdown(Language),
+                Row::Dropdown(AnimationFps),
+                S(AdaptiveEffects,"Adaptive effects"),
+                S(UpdateCheck,"Automatically check GitHub for updates"),
+            ]));
             v.push(("Search",vec![Row::Choice(WinSpotlight,"Windows key",&["Start menu","Apps window","Spotlight","Full-screen Launchpad"]),S(SpotlightHotkey,"Alt+Space opens Spotlight")]));
             let mut tab=vec![S(Switcher,"Mac-style Alt+Tab")];
             if c.app_switcher {
@@ -500,11 +529,12 @@ fn font_name(index: usize) -> &'static str {
 
 pub struct Settings {
     editor: Option<Box<Editor>>,
+    animation: animation::Controls,
     advanced:bool,
     claude_login:bool,
     cfg: Config,
     /// the restart-only settings as this process started with them
-    started: [bool; 4],
+    started: [bool; 5],
     /// "Reset to Defaults" was clicked once: the next click on it resets
     confirm_reset: bool,
     /// the sidebar page shown
@@ -513,12 +543,26 @@ pub struct Settings {
 
 impl Settings {
     pub fn new(cfg: &Config) -> Settings {
-        Settings { editor:None,advanced:false,claude_login:claude_login_present(), cfg: cfg.clone(), started: restart_state(cfg), confirm_reset: false, pane: 0 }
+        Self::with_login(cfg, claude_login_present())
+    }
+
+    fn with_login(cfg: &Config, claude_login: bool) -> Settings {
+        Settings {
+            editor: None,
+            animation: Default::default(),
+            advanced: false,
+            claude_login,
+            cfg: cfg.clone(),
+            started: restart_state(cfg),
+            confirm_reset: false,
+            pane: usize::from(cfg.island_only),
+        }
     }
 
     /// The restart-only settings this process is actually running with.
-    pub fn set_started(&mut self, started: [bool; 4]) {
+    pub fn set_started(&mut self, started: [bool; 5]) {
         self.started = started;
+        self.pane = usize::from(started[4]);
     }
 
     fn restart_due(&self) -> bool {
@@ -591,12 +635,12 @@ impl Settings {
             ui.text(x + 6.0, y, t(title), 12.5, 600, (207,220,242,211), w-12.);
             y + 22.0
         };
-        let switch_h=if self.pane==0 {28.}else{SWITCH_H};
+        let switch_h=if self.pane<=1 {28.}else{SWITCH_H};
         let slider_h=if self.pane==0 {32.}else{SLIDER_H};
         let h: f32 = rows
             .iter()
             .map(|r| match r {
-                Row::Quick(_) | Row::Switch(..) => switch_h,
+                Row::Quick(_) | Row::Switch(..) | Row::Island => switch_h,
                 Row::Slider(..) => slider_h,
                 Row::Dropdown(_) | Row::Menu(..) | Row::Choice(..) | Row::Swatches(..) => CHOICE_H,
                 Row::Note(s) => note_h(ui, t(s), w),
@@ -610,6 +654,27 @@ impl Settings {
         let n = rows.len();
         for (i, r) in rows.iter().enumerate() {
             match *r {
+                Row::Island=>{
+                    let cy=ry+switch_h/2.;
+                    let link_w = if self.started[4] { w / 2. } else { w };
+                    if ui.hit(ID_ISLAND,x+3.,ry,link_w-6.,switch_h){ui.fill(x+4.,ry+2.,link_w-8.,switch_h-4.,10.,white(19));}
+                    ui.glyph(x+INSET+8.,cy,'\u{E713}',15.,white(226));
+                    ui.text_mid(x+INSET+27.,cy,t("Island settings"),13.5,450,white(242),link_w-2.*INSET-48.);
+                    ui.glyph(x+link_w-INSET-5.,cy,'\u{E76C}',11.,white(183));
+                    self.animation.focus_ring(ui, ID_ISLAND, x+3., ry, link_w-6., switch_h);
+                    if self.started[4] {
+                        let left = x + link_w;
+                        ui.fill(left, ry+5., 0.7, switch_h-10., 0., white(22));
+                        if ui.hit(ID_ISLAND_QUIT, left+3., ry, link_w-6., switch_h) {
+                            ui.fill(left+4., ry+2., link_w-8., switch_h-4., 10., white(19));
+                        }
+                        let danger = (255,146,139,255);
+                        ui.glyph(left+INSET+8., cy, '\u{E7E8}', 15., danger);
+                        ui.text_mid(left+INSET+27., cy, t("Quit Dock"), 13.5, 450, danger, link_w-2.*INSET-27.);
+                        self.animation.focus_ring(ui, ID_ISLAND_QUIT, left+3., ry, link_w-6., switch_h);
+                    }
+                    ry+=switch_h;
+                }
                 Row::Quick(row) => {
                     let cy=ry+switch_h/2.;
                     if ui.hit(9100+row,x+3.,ry,w-6.,switch_h) {ui.fill(x+4.,ry+2.,w-8.,switch_h-4.,12.,white(15));}
@@ -646,6 +711,7 @@ impl Settings {
                     let cx=right+if on{24.}else{10.};
                     ui.circle(cx,cy+0.7,8.6,(0,0,0,48));
                     ui.circle(cx,cy,if ui.pressed==Some(id){7.}else{8.},white(if disabled{95}else{255}));
+                    self.animation.focus_ring(ui, id, x + 3., ry, w - 6., switch_h);
                     ry += switch_h;
                 }
                 Row::Slider(k,label,lo,hi) if self.pane==0 => {
@@ -680,6 +746,10 @@ impl Settings {
                     ui.glyph(left + width - 14.0, cy, '\u{E70D}', 10.0, white(0xC0));
                     ry += CHOICE_H;
                 }
+                Row::Dropdown(Key::AnimationFps) => {
+                    self.animation.draw(ui, x + INSET, ry + CHOICE_H / 2., w - 2. * INSET, self.cfg.animation_fps);
+                    ry += CHOICE_H;
+                }
                 Row::Dropdown(key) => {
                     let selected = self.value(key) as usize;
                     let (id, caption, name) = if key == Key::InterfaceFont {
@@ -691,7 +761,7 @@ impl Settings {
                     ui.text_mid(x + INSET, cy, t(caption), 13.0, 400, white(0xEB), 0.0);
                     let width = if key == Key::InterfaceFont {
                         w - 2.0 * INSET - ui.text_w(t(caption), 13.0, 400) - 12.0
-                    } else { 132.0 };
+                    } else { DROPDOWN_W };
                     let left = x + w - INSET - width;
                     let hover = ui.hit(id, left, cy - 13.0, width, 26.0);
                     ui.fill(left, cy - 13.0, width, 26.0, 7.0, white(if hover { 0x42 } else { 0x28 }));
@@ -784,6 +854,8 @@ fn value_of(c: &Config, k: Key) -> f64 {
         Key::MagnifySpeed => c.magnify_speed,
         Key::HideDelay => c.hide_delay_ms,
         Key::HideSpeed => c.hide_speed,
+        Key::AnimationFps => c.animation_fps as f64,
+        Key::AdaptiveEffects => b(c.adaptive_effects),
         Key::InterfaceFont => crate::gfx::interface_font_index(&c.interface_font) as f64,
         Key::Language => LANGUAGES.iter().position(|&(code, _)| code == c.language).unwrap_or(0) as f64,
         Key::LaunchpadStyle => STYLES.iter().position(|l| *l == c.launchpad_style).unwrap_or(0) as f64,
@@ -813,6 +885,7 @@ fn value_of(c: &Config, k: Key) -> f64 {
         Key::HideTaskbar => b(c.hide_taskbar),
         Key::DockStatus=>b(c.dock_status),
         Key::MenuBar => b(c.menu_bar),
+        Key::IslandOnly => b(c.island_only),
         Key::Widgets => b(c.desktop_widgets),
         Key::Switcher => b(c.app_switcher),
         Key::ThisScreen => b(c.switcher_this_screen),
@@ -835,7 +908,6 @@ fn value_of(c: &Config, k: Key) -> f64 {
         Key::ReduceMotion => b(c.reduce_motion),
         Key::LiveGlass => b(c.live_glass),
         Key::LaunchBounce => b(c.launch_bounce),
-        Key::BounceUntilOpened => b(c.attention_repeat),
     }
 }
 
@@ -844,7 +916,7 @@ fn note_h(ui: &Ui, s: &str, w: f32) -> f32 {
     lines.len() as f32 * ui.line_h(11.5, 400) + 16.0
 }
 
-const ALL: [Key; 64] = [Key::DockStatus,
+const ALL: [Key; 66] = [Key::DockStatus,
     Key::RightDesktop,Key::RightOverview,Key::RightSnip,Key::RightLock,
     Key::WindowsLogo,Key::GlassStyle,Key::Transmission,Key::Blur,Key::Refraction,Key::Highlight,Key::Glow,
     Key::StageSidebar,
@@ -852,9 +924,10 @@ const ALL: [Key; 64] = [Key::DockStatus,
     Key::IconSize, Key::Magnify, Key::AutoHide, Key::Recents, Key::WindowFan, Key::Downloads, Key::Batteries, Key::Tiles, Key::Badges,
     Key::HideTaskbar, Key::MenuBar, Key::Widgets, Key::Switcher, Key::ThisScreen, Key::PerWindow, Key::AltBacktick, Key::WinSpotlight, Key::SpotlightHotkey, Key::BatteryPct, Key::AiUsage, Key::ClaudeOAuth,
     Key::TrayIcons, Key::SecondaryDocks, Key::Genie, Key::GenieMs, Key::MagnifySpeed, Key::HideDelay, Key::HideSpeed, Key::ReduceMotion,
-    Key::Language, Key::InterfaceFont, Key::LaunchpadStyle, Key::Seasonal, Key::Snow, Key::LiveGlass, Key::LaunchBounce, Key::BounceUntilOpened,
+    Key::Language, Key::InterfaceFont, Key::LaunchpadStyle, Key::Seasonal, Key::Snow, Key::LiveGlass, Key::LaunchBounce,
     Key::DockTint, Key::DockTintColor, Key::DockTintStrength, Key::DockGap, Key::DockPosition, Key::MenuBarSolid,
     Key::DockHidden, Key::WindowPreview, Key::WindowDots, Key::ClickCycles, Key::MenuBarFullscreen, Key::UpdateCheck, Key::HideMaximized,
+    Key::AnimationFps, Key::AdaptiveEffects, Key::IslandOnly,
 ];
 
 fn id_of(k: Key) -> u32 {
@@ -1014,7 +1087,18 @@ impl Content for Settings {
     fn editing_apps(&self)->bool {self.editor.is_some()}
     fn quick_editor(&mut self,editor:Editor){self.pane=2;self.editor=Some(Box::new(editor));}
     fn escape(&mut self)->Cmd{
-        if self.editor.take().is_some(){Cmd::None}else{Cmd::Close}
+        if self.animation.cancel_edit() || self.editor.take().is_some(){Cmd::None}else{Cmd::Close}
+    }
+    fn editing_number(&self) -> bool { self.animation.editing() }
+    fn opened(&mut self, hwnd: isize) { self.animation.owner = hwnd; }
+    fn placed(&mut self, spots: &[crate::flyout::Spot], origin: (i32, i32), dpi: f32) {
+        self.animation.place(spots, origin, dpi);
+    }
+    fn focus_spot(&self) -> Option<u32> { self.animation.focus }
+    fn key(&mut self, vk: u32) -> Cmd { self.animation_key(vk) }
+    fn char(&mut self, c: char) -> Cmd {
+        self.animation.type_char(c);
+        Cmd::None
     }
     fn right_click(&mut self,id:u32)->Cmd{
         if let Some(ed)=&self.editor { ed.remove(id); }
@@ -1090,10 +1174,11 @@ impl Content for Settings {
                 _=>ui.glyph(21.,cy,'\u{E713}',18.,col),
             }
             ui.text_mid(42.,cy,t(name),14.,if current{600}else{450},white(if current{255}else{225}),SIDE_W-48.);
+            self.animation.focus_ring(ui, ID_PANE + i as u32, 0., sy, SIDE_W, 38.);
             sy+=44.;
         }
         if due {
-            let msg = t("Restart Dock to apply the menu bar, widgets and Alt+Tab changes.");
+            let msg = t("Restart WinDock to apply these changes.");
             let mh = ui.wrapped_lines(msg, 11.5, 400, SIDE_W - 8.0).len() as f32 * ui.line_h(11.5, 400);
             ui.text_wrap(4.0, bottom - 40.0 - mh - 8.0, msg, 11.5, 400, white(0xD9), SIDE_W - 8.0);
             button(ui, ID_RESTART, 0.0, bottom - 30.0, SIDE_W, t("Restart Dock"), true);
@@ -1106,12 +1191,18 @@ impl Content for Settings {
             ed.draw(ui,x,pw);
             return bottom;
         }
-        let captions=["Dock behavior, apps and motion","Status items and system controls","Window groups, widgets and weather","Language, search and shortcuts","One material across your desktop","Choose what appears on the right"];
+        let captions=["Dock behavior, apps and motion","Status items and system controls","Window groups, widgets and weather","Adaptive effects slow background updates only under sustained load.","One material across your desktop","Choose what appears on the right"];
         ui.text_mid(x+5.,19.,t(PANES[self.pane]),23.,700,white(250),pw);
-        ui.text_mid(x+6.,47.,t(captions[self.pane]),12.5,400,(203,215,237,195),pw);
-        if self.pane==0 {action(ui,9102,x+pw-244.,6.,244.,'\u{E8B5}',"Import taskbar pins",false);}
+        let island_only = self.started[4];
+        let caption = if island_only && self.pane == 1 { "Dynamic Island only" } else { captions[self.pane] };
+        ui.text_mid(x+6.,47.,t(caption),12.5,400,(203,215,237,195),pw);
+        if self.pane==0 && !island_only {action(ui,9102,x+pw-244.,6.,244.,'\u{E8B5}',"Import taskbar pins",false);}
         let mut y=if self.pane==0 {68.}else{76.};
         for (title, mut rows) in pane_groups(self.pane, &self.cfg) {
+            if island_only && ((self.pane == 1 && !matches!(rows.first(), Some(Row::Switch(Key::IslandOnly, _))))
+                || matches!(rows.first(), Some(Row::Quick(_)))) {
+                continue;
+            }
             if rows.iter().any(|row|matches!(row,Row::Switch(Key::ClaudeOAuth,_))) && self.cfg.claude_usage_oauth && !self.claude_login{
                 rows.push(Row::Note("no Claude Code login"));
             }
@@ -1122,15 +1213,15 @@ impl Content for Settings {
                 y+=50.;
                 if !self.advanced{continue;}
             }
-            y = self.group(ui, x, y, pw, title, &rows) + if self.pane==0 {10.}else{18.};
-            if matches!(rows.first(),Some(Row::Switch(Key::Widgets,_))) && self.cfg.desktop_widgets && self.started[1] {
+            y = self.group(ui, x, y, pw, title, &rows) + if self.pane<=1 {10.}else{18.};
+            if !island_only && matches!(rows.first(),Some(Row::Switch(Key::Widgets,_))) && self.cfg.desktop_widgets && self.started[1] {
                 action(ui,ID_WIDGETS,x,y-10.,pw,'\u{E70F}',"Edit Widgets…",false);
                 y+=48.;
             }
         }
         let bw=(pw-12.)/2.;
         match self.pane{
-            2=>{
+            2 if !island_only=>{
                 ui.text(x+6.,y,t("Quick actions"),12.5,600,(207,220,242,211),pw);
                 y+=22.;
                 action(ui,ID_OVERVIEW,x,y,bw,'\u{E7C4}',"Mission Control",false);
@@ -1171,6 +1262,9 @@ impl Content for Settings {
     }
 
     fn click_at(&mut self, id: u32, fx: f32, owner: HWND, anchor: (i32, i32)) -> Cmd {
+        if self.animation_click(id) {
+            return Cmd::None;
+        }
         if self.editor.is_some(){
             if id==editor::DONE {self.editor=None;return Cmd::None;}
             if id==editor::TAP {
@@ -1182,11 +1276,16 @@ impl Content for Settings {
                 return Cmd::None;
             }
         }
-        if matches!(id,9100|9101) {
+        if !self.started[4] && matches!(id,9100|9101) {
             crate::push(crate::Ev::Settings(Change::Quick(if id==9100{Edit::Trigger}else{Edit::Open},owner,anchor)));
             return Cmd::None;
         }
+        let fps_options;
         let (key, options): (Key, Vec<&str>) = match id {
+            id if id == id_of(Key::AnimationFps) => {
+                fps_options = animation::options();
+                (Key::AnimationFps, fps_options.iter().map(String::as_str).collect())
+            }
             ID_LANGUAGE => (Key::Language, LANGUAGES.iter().map(|&(_, name)| t(name)).collect()),
             ID_DOCK_POS => (Key::DockPosition, POS_NAMES.iter().copied().map(t).collect()),
             ID_FONT => (Key::InterfaceFont, (0..crate::gfx::interface_fonts().len()).map(font_name).collect()),
@@ -1198,7 +1297,11 @@ impl Content for Settings {
             }
             _ => return self.click(id, fx),
         };
-        let selected = self.value(key) as usize;
+        let selected = if key == Key::AnimationFps {
+            animation::selected_index(self.cfg.animation_fps)
+        } else {
+            self.value(key) as usize
+        };
         unsafe {
             let Ok(menu) = CreatePopupMenu() else { return Cmd::None };
             for (index, name) in options.iter().enumerate() {
@@ -1232,7 +1335,11 @@ impl Content for Settings {
             let choice = TrackPopupMenu(menu, flags, anchor.0, y, 0, owner, None).0;
             let _ = DestroyMenu(menu);
             if choice > 0 {
-                self.set(key, (choice - 1) as f64, true);
+                if key == Key::AnimationFps {
+                    self.choose_frame_rate((choice - 1) as usize);
+                } else {
+                    self.set(key, (choice - 1) as f64, true);
+                }
             }
         }
         Cmd::None
@@ -1245,7 +1352,9 @@ impl Content for Settings {
             117=>self.advanced=!self.advanced,
             118=>self.set(Key::GlassStyle,0.,true),
             119=>crate::support::open(),
-            9102=>push(Ev::Settings(Change::ImportPins)),
+            9102 if !self.started[4] => push(Ev::Settings(Change::ImportPins)),
+            ID_ISLAND=>crate::island::send(crate::island::Event::Settings),
+            ID_ISLAND_QUIT if self.started[4] => push(Ev::Settings(Change::Quit)),
             ID_RESET_ALL if !confirming => self.confirm_reset = true,
             ID_RESET_ALL => {
                 for (k, v) in defaults_differing(&self.cfg) {
@@ -1260,9 +1369,9 @@ impl Content for Settings {
             ID_CHECK => crate::update::check(true),
             ID_RESTART => push(Ev::Settings(Change::Restart)),
             _ if (ID_PANE..ID_PANE + PANES.len() as u32).contains(&id) => {self.editor=None;self.pane = (id - ID_PANE) as usize;},
-            ID_OVERVIEW => crate::overview::open(),
-            ID_NOTICES => push(Ev::Notices),
-            ID_WIDGETS if self.cfg.desktop_widgets && self.started[1] => push(Ev::Settings(Change::EditWidgets(usize::MAX))),
+            ID_OVERVIEW if !self.started[4] => crate::overview::open(),
+            ID_NOTICES if !self.started[4] => push(Ev::Notices),
+            ID_WIDGETS if !self.started[4] && self.cfg.desktop_widgets && self.started[1] => push(Ev::Settings(Change::EditWidgets(usize::MAX))),
             _ if (ID_CHOICE..ID_CHOICE + 10 * CHOICES.len() as u32).contains(&id) => {
                 let offset = id - ID_CHOICE;
                 self.set(CHOICES[(offset / 10) as usize], (offset % 10) as f64, true)
@@ -1307,6 +1416,101 @@ fn pick_colour(owner: HWND, start: (u8, u8, u8)) -> Option<(u8, u8, u8)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "renders standalone settings with synthetic preferences into target"]
+    fn standalone_settings_snapshot() {
+        crate::i18n::set("zh-CN");
+        for standalone in [false, true] {
+            let mut cfg = Config::default();
+            cfg.language = "zh-CN".into();
+            cfg.menu_bar = true;
+            cfg.island_only = standalone;
+            let mut panel = Settings::with_login(&cfg, false);
+            panel.set_started(restart_state(&cfg));
+            panel.pane = 1;
+            if !standalone { panel.cfg.island_only = true; }
+            let (w, h, px) = crate::flyout::snapshot(&mut panel, 2.);
+            let path = format!(r"{}\target\island-only-{standalone}.png", env!("CARGO_MANIFEST_DIR"));
+            assert!(crate::gfx::save_png(&path, w, h, &px));
+        }
+        crate::i18n::set("en");
+    }
+
+    #[test]
+    fn island_only_starts_on_island_and_omits_inactive_actions() {
+        let mut cfg = Config::default();
+        cfg.desktop_widgets = true;
+        let mut panel = Settings::with_login(&cfg, false);
+        let mut started = restart_state(&cfg);
+        started[4] = true;
+        panel.set_started(started);
+        assert_eq!(panel.pane, 1);
+        let (_, spots) = crate::flyout::pointer_preview(&mut panel, 1.25, None, None);
+        for id in [ID_ISLAND, ID_ISLAND_QUIT, id_of(Key::IslandOnly), ID_RESTART] {
+            assert!(spots.iter().any(|s| s.id == id));
+        }
+        assert!(!spots.iter().any(|s| s.id == id_of(Key::MenuBar)));
+        for pane in [0, 2] {
+            panel.click(ID_PANE + pane, 0.);
+            let (_, spots) = crate::flyout::pointer_preview(&mut panel, 1.25, None, None);
+            assert!(!spots.iter().any(|s| matches!(s.id, ID_WIDGETS | ID_NOTICES | ID_OVERVIEW | 9100..=9102)));
+        }
+    }
+
+    #[test]
+    fn island_only_restart_preserves_desktop_preferences() {
+        for initial in [false, true] {
+            let mut cfg = Config::default();
+            cfg.island_only = initial;
+            cfg.menu_bar = true;
+            cfg.dock_hidden = false;
+            cfg.hide_taskbar = true;
+            let mut panel = Settings::with_login(&cfg, false);
+            panel.pane = 1;
+            assert_eq!(panel.started[4], initial);
+            for next in [!initial, initial] {
+                panel.click(id_of(Key::IslandOnly), 0.5);
+                let event = crate::EVENTS.with(|q| q.borrow_mut().pop());
+                assert!(matches!(event, Some(Ev::Settings(Change::Set(Key::IslandOnly, n, true))) if (n >= 0.5) == next));
+                assert_eq!(panel.cfg.island_only, next);
+                assert_eq!(panel.restart_due(), initial != next);
+                assert!(panel.cfg.menu_bar && !panel.cfg.dock_hidden && panel.cfg.hide_taskbar);
+                let (_, spots) = crate::flyout::pointer_preview(&mut panel, 1.25, None, None);
+                assert_eq!(spots.iter().any(|s| s.id == ID_ISLAND_QUIT), initial);
+                if initial {
+                    panel.click(ID_ISLAND_QUIT, 0.5);
+                    let event = crate::EVENTS.with(|q| q.borrow_mut().pop());
+                    assert!(matches!(event, Some(Ev::Settings(Change::Quit))));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn island_settings_link_remains_reachable_without_a_live_menu_bar(){
+        for bar_enabled in [true,false] {
+            let mut cfg=Config::default();
+            cfg.menu_bar=bar_enabled;
+            cfg.ai_usage=true;
+            cfg.claude_usage_oauth=true;
+            cfg.dock_status=true;
+            let mut panel = Settings::with_login(&cfg, false);
+            panel.pane = 1;
+            for dpi in [1.,1.25,1.5,2.]{
+                let (_,spots)=crate::flyout::pointer_preview(&mut panel,dpi,None,None);
+                let links:Vec<_>=spots.iter().filter(|s|s.id==ID_ISLAND).collect();
+                assert_eq!(links.len(),1);
+                let toggle = spots.iter().find(|s| s.id == id_of(Key::IslandOnly)).unwrap();
+                assert!(toggle.h >= 24. && toggle.y + toggle.h <= links[0].y);
+                assert!(links[0].w>100. && links[0].h>=24.);
+                assert!(spots.iter().all(|s|s.y+s.h<=TITLE_H+14.+PANE_H));
+            }
+            panel.click(ID_ISLAND,0.5);
+            let event=crate::EVENTS.with(|q|q.borrow_mut().pop());
+            assert!(matches!(event,Some(Ev::Island(crate::island::Event::Settings))));
+        }
+    }
 
     #[test]
     fn tint_colour_from_the_picker() {
@@ -1411,7 +1615,7 @@ mod tests {
         let mut c=Config::default();
         c.stage_manager=true; c.menu_bar=true; c.ai_usage=true; c.app_switcher=true;
         let mut seen=Vec::new();
-        for (page,count) in [13,9,3,6,0,4].into_iter().enumerate(){
+        for (page,count) in [13,10,3,7,0,4].into_iter().enumerate(){
             let before=seen.len();
             for (_,rows) in pane_groups(page,&c){
                 for row in rows{
@@ -1429,7 +1633,7 @@ mod tests {
             }
             assert_eq!(seen.len()-before,count);
         }
-        assert_eq!(seen.len(),35); // Win is now a segmented choice.
+        assert_eq!(seen.len(),37); // Win is now a segmented choice.
         for key in [Key::Stage,Key::MenuBar,Key::AiUsage,Key::Switcher]{
             apply(&mut c,key,0.);
         }

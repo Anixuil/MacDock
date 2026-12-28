@@ -760,20 +760,7 @@ impl ControlCenter {
                 if !m.can(index as u8) { bx+=28.;continue; }
                 let by = y + (h - 28.0) / 2.0;
                 ui.hit(id,bx,by,28.,28.);
-                let (x,y)=(bx+14.,by+14.);
-                if id==ID_PLAY && m.playing {
-                    for dx in [-6.,1.5] {ui.fill(x+dx,y-7.,4.5,14.,1.3,white(255));}
-                }else{
-                    let dir=if id==ID_PREV {-1.}else{1.};
-                    let size=if id==ID_PLAY {7.5}else{5.4};
-                    let mut p=tiny_skia::PathBuilder::new();
-                    p.move_to(x-dir*size*0.72,y-size);
-                    p.line_to(x+dir*size*0.93,y);
-                    p.line_to(x-dir*size*0.72,y+size);
-                    p.close();
-                    ui.mark(p,white(249),0.);
-                    if id!=ID_PLAY {ui.line(x+dir*5.6,y-4.8,x+dir*5.6,y+4.8,2.,white(246));}
-                }
+                ui.media_symbol(bx+14.,by+14.,index,m.playing,white(255));
                 bx += 28.0;
             }
             y += h + 8.0;

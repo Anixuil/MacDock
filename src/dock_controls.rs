@@ -1,6 +1,7 @@
 //! Bottom Dock controls. Layout and hit testing share the same DIP rectangles.
 use crate::gfx;
-use tiny_skia::{Color,FillRule,FilterQuality,Paint,PathBuilder,Pattern,Pixmap,PixmapMut,PixmapPaint,Point,SpreadMode,Stroke,Transform};
+use windows::Win32::Foundation::RECT;
+use tiny_skia::{Color,FillRule,FilterQuality,Paint,PathBuilder,Pattern,Pixmap,PixmapMut,Point,SpreadMode,Stroke,Transform};
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub(super) enum Button { Previous, PlayPause, Next, Desktop, Overview, Heart, Snip, Lock, System }
@@ -189,19 +190,99 @@ impl Layout {
 
 type Tint=Option<(u8,u8,u8,u8)>;
 
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 struct Key {
     x:i32,y:i32,w:u32,h:u32,dpi:u32,extra:u32,scene:u64,track:u64,
+    scene_origin:Option<(u32,u32)>,
     tint:Tint,
+}
+
+impl Key {
+    /// 层的坐标均在窗口位图内。升降时还要擦掉原位置的文字和抗锯齿边缘。
+    fn dirty_rect(self, player: bool, width:u32, height:u32) -> Option<RECT> {
+        let right = self.x + self.w as i32;
+        let bottom = self.y + self.h as i32;
+        if self.x < 0 || self.y < 0 || right > width as i32 || bottom > height as i32 {
+            return None;
+        }
+        let dpi = f32::from_bits(self.dpi);
+        let text_height = if player && self.extra != 0 { (84. * dpi).ceil() as i32 } else { 0 };
+        Some(RECT {
+            left: self.x,
+            top: self.y,
+            right: if player {right} else {(right + (22. * dpi).ceil() as i32).min(width as i32)},
+            bottom: (bottom.max(self.y + text_height) + 1).min(height as i32),
+        })
+    }
+}
+
+/// 调用方先用 dirty_rect 检查范围。裁剪到窗口边缘后，旧像素清除、快照和恢复使用同一组行。
+fn control_rows(bytes: &mut [u8], stride: usize, rect: RECT) -> impl Iterator<Item=&mut [u8]> {
+    let (left,right)=(rect.left as usize*4,rect.right as usize*4);
+    bytes[rect.top as usize*stride..rect.bottom as usize*stride]
+        .chunks_exact_mut(stride).map(move |row| &mut row[left..right])
+}
+
+#[derive(Clone,Copy,PartialEq)]
+struct GroupFrame {
+    glass: Key,
+    bounds: RECT,
+    beat: u64,
+}
+
+/// 扫过中间图标时两侧控件通常保持不变。只缓存透明区域上的完整成品，保留同一块存储供下一次节拍复用。
+#[derive(Default)]
+struct RestingGroup {
+    stamp: Option<GroupFrame>,
+    pixels: Vec<u8>,
+}
+
+impl RestingGroup {
+    const MAX_BYTES: usize = 512 * 1024;
+
+    /// 控件可能因小屏、拖动或标签遮挡而与其他内容重叠。目标区域已有任何像素时仍按原顺序混合。
+    fn can_reuse(pm:&mut PixmapMut, rect:RECT) -> bool {
+        const ZERO: [u8; 4096]=[0;4096];
+        let stride=pm.width() as usize*4;
+        let span=(rect.right-rect.left) as usize*4;
+        if span*(rect.bottom-rect.top) as usize>Self::MAX_BYTES {return false;}
+        control_rows(pm.data_mut(),stride,rect).all(|row|row.chunks(ZERO.len()).all(|c|c==&ZERO[..c.len()]))
+    }
+
+    fn capture(&mut self, pm:&mut PixmapMut, frame:GroupFrame) {
+        let rect=frame.bounds;
+        let stride=pm.width() as usize*4;
+        let span=(rect.right-rect.left) as usize*4;
+        let len=span*(rect.bottom-rect.top) as usize;
+        self.pixels.clear();
+        self.pixels.reserve_exact(len);
+        for row in control_rows(pm.data_mut(),stride,rect) {
+            self.pixels.extend_from_slice(row);
+        }
+        self.stamp=Some(frame);
+    }
+
+    fn restore(&self, pm:&mut PixmapMut, frame:GroupFrame) -> bool {
+        if self.stamp!=Some(frame) {return false;}
+        let rect=frame.bounds;
+        let stride=pm.width() as usize*4;
+        let span=(rect.right-rect.left) as usize*4;
+        for (row,stored) in control_rows(pm.data_mut(),stride,rect).zip(self.pixels.chunks_exact(span)) {
+            row.copy_from_slice(stored);
+        }
+        true
+    }
 }
 
 #[derive(Default)]
 pub(super) struct Panels {
     layers:[Option<(Key,Pixmap,[bool;4],bool)>;2],
+    resting:[RestingGroup;2],
     status_ink:Option<((u32,u32,bool,bool),Pixmap)>,
     caption:Option<Pixmap>,
     outgoing:Option<Pixmap>,
     detail:Option<(usize,Pixmap)>,
+    cover_cache:CoverCache,
     pub inside:bool,
     status:Option<(u16,u16,u16,u16,Option<(u8,bool,bool)>,Option<crate::menubar::Net>)>,
     pub widths:Option<[f32;4]>,
@@ -215,8 +296,10 @@ pub(super) struct Panels {
     mini:Option<((u64,u32,u32,bool,u64,u64,u32),Pixmap)>,
     motion:Motion,
     pub revision:u64,
-    last_composite:Option<u64>,
-    pub beat_timer:bool,
+    // 音乐卡和快捷区分别失效，节拍只影响前者。
+    dirty:[bool;2],
+    painted_beat:u64,
+    pub beat_period_ms:u32,
     pub beat:u64,
     previous:Option<std::sync::Arc<Pixmap>>,
     pub listening:bool,
@@ -265,13 +348,24 @@ fn palette(art:Option<&Pixmap>)->[u8;3] {
 // compositor transmit a fraction of the live scene through the middle.
 pub(super) fn transmit(p:&mut Pixmap) {
     let (w,h)=(p.width() as usize,p.height() as usize);
+    // 透射率只取决于像素到最近边缘的距离。每行中段共用同一增益，左右边缘对称。
+    let gain = |distance:usize| {
+        let t = (distance as f32 / h as f32 * 6.).min(1.);
+        246 - (36. * t * t * (3. - 2. * t)) as u16
+    };
+    let scale = |bytes:&mut [u8], factor:u16| {
+        for c in bytes { *c = ((*c as u16 * factor + 128) >> 8) as u8; }
+    };
+    let rim = h.div_ceil(6).min(w / 2);
     for (j,row) in p.data_mut().chunks_exact_mut(w*4).enumerate() {
-        let v=(j.min(h-1-j) as f32/h as f32*6.).min(1.);
-        for (i,px) in row.chunks_exact_mut(4).enumerate() {
-            if px[3]==0 {continue;}
-            let t=v.min((i.min(w-1-i) as f32/h as f32*6.).min(1.));
-            let gain=246-(36.*t*t*(3.-2.*t)) as u16;
-            for c in px {*c=((*c as u16*gain+128)>>8) as u8;}
+        let edge = j.min(h - 1 - j).min(rim);
+        let (left, rest) = row.split_at_mut(edge * 4);
+        let (middle, right) = rest.split_at_mut((w - 2 * edge) * 4);
+        scale(middle,gain(edge));
+        for (i,(a,b)) in left.chunks_exact_mut(4).zip(right.rchunks_exact_mut(4)).enumerate() {
+            let factor = gain(i);
+            scale(a,factor);
+            scale(b,factor);
         }
     }
 }
@@ -318,34 +412,102 @@ pub(super) fn shoulder(pm:&mut PixmapMut,rect:(i32,i32,i32,i32),right:bool,power
     }
 }
 
-// Two reflected bands share the album hue. Recolour only covered pixels
-// near the left end; no full-width gradients or extra render targets.
-pub(super) fn spill(pm:&mut PixmapMut,rect:(i32,i32,i32,i32),light:[u8;4]) {
-    let [red,green,blue,strength]=light;
-    if strength==0 {return;}
-    let (x,y,w,h)=rect;
-    if h<1 || w<1 {return;}
-    let (sw,sh)=(pm.width() as i32,pm.height() as i32);
-    let reach=(h*5).min(w);
-    let data=pm.data_mut();
-    for j in y.max(0)..(y+h).min(sh) {
-        let v=((j-y) as f32+0.5)/h as f32;
-        let rim=(1.-v.min(1.-v)*6.).max(0.);
-        let power=strength as f32*(0.35+0.24*v+0.95*rim*rim);
-        for i in x.max(0)..(x+reach).min(sw) {
-            let t=(i-x) as f32/reach as f32;
-            let k=((power*(1.-t)*(1.-t)) as u32).min(256);
-            let o=((j*sw+i)*4) as usize;
-            let a=data[o+3] as u32;
-            for (c,src) in [blue,green,red].into_iter().enumerate() {
-                let dst=data[o+c] as u32;
-                data[o+c]=((dst*(256-k)+src as u32*a/255*k+128)>>8) as u8;
+/// 反光只影响左侧五倍板高。分段复用各列衰减，保留每个像素的原始透明度。
+pub(super) fn spill(pm: &mut PixmapMut, rect: (i32,i32,i32,i32), light: [u8;4]) {
+    let [red, green, blue, strength] = light;
+    let (x, y, w, h) = rect;
+    if strength == 0 || h < 1 || w < 1 { return; }
+    let (sw, sh) = (pm.width() as i32, pm.height() as i32);
+    let reach = (h * 5).min(w);
+    let (left, right) = (x.max(0), (x + reach).min(sw));
+    let (top, bottom) = (y.max(0), (y + h).min(sh));
+    if left >= right || top >= bottom { return; }
+
+    let data = pm.data_mut();
+    let mut falloff = [0.0_f32; 768];
+    for start in (left..right).step_by(falloff.len()) {
+        let count = ((right - start) as usize).min(falloff.len());
+        let span = &mut falloff[..count];
+        for (i, value) in span.iter_mut().enumerate() {
+            *value = 1. - (start - x + i as i32) as f32 / reach as f32;
+        }
+        for j in top..bottom {
+            let v = ((j - y) as f32 + 0.5) / h as f32;
+            let rim = (1. - v.min(1. - v) * 6.).max(0.);
+            let power = strength as f32 * (0.35 + 0.24*v + 0.95*rim*rim);
+            // 单调衰减到系数不足 1 后，截断值都是 0。保持原乘法顺序以免临界值改变。
+            let active = span.partition_point(|&t| power*t*t >= 1.);
+            let offset = (j * sw + start) as usize * 4;
+            let row = &mut data[offset..offset + active*4];
+            for (pixel, &t) in row.chunks_exact_mut(4).zip(span.iter()) {
+                let k = ((power*t*t) as u16).min(256);
+                let alpha = u16::from(pixel[3]);
+                // 两个权重之和为 256，含舍入的最大值为 255*256+128，u16 足够。
+                for (c, color) in [blue, green, red].into_iter().enumerate() {
+                    let dst = u16::from(pixel[c]);
+                    let src = u16::from(color) * alpha / 255;
+                    pixel[c] = ((dst * (256 - k) + src * k + 128) >> 8) as u8;
+                }
             }
         }
     }
 }
 
+#[test]
+fn spill_matches_scalar_at_clipped_segment_edges() {
+    let mut source = Pixmap::new(832, 192).unwrap();
+    for (i, px) in source.data_mut().chunks_exact_mut(4).enumerate() {
+        let a = i as u8;
+        px.copy_from_slice(&[a / 2, a, a / 3, a]);
+    }
+    for ((x, y, w, h), light) in [
+        ((17, 20, 1500, 122), [67, 171, 225, 120]),
+        ((-85, -23, 1550, 311), [255, 101, 0, 255]),
+        ((23, 13, 805, 163), [248, 128, 88, 74]),
+        ((4, 77, 769, 200), [94, 183, 221, 1]),
+        ((688, 148, 140, 49), [240, 65, 10, 0]),
+    ] {
+        let mut expected = source.clone();
+        let mut actual = source.clone();
+        spill(&mut actual.as_mut(), (x, y, w, h), light);
+        let reach = w.min(h * 5);
+        for j in y.max(0)..(y + h).min(192) {
+            let v = ((j - y) as f32 + 0.5) / h as f32;
+            let rim = (1. - v.min(1. - v) * 6.).max(0.);
+            let power = light[3] as f32 * (0.35 + 0.24*v + 0.95*rim*rim);
+            for i in x.max(0)..(x + reach).min(832) {
+                let t = (i - x) as f32 / reach as f32;
+                let k = ((power * (1. - t) * (1. - t)) as u32).min(256);
+                let p = &mut expected.data_mut()[((j * 832 + i) * 4) as usize..][..4];
+                for c in 0..3 {
+                    let tint = light[2-c] as u32 * p[3] as u32 / 255;
+                    p[c] = ((p[c] as u32 * (256-k) + tint*k + 128) >> 8) as u8;
+                }
+            }
+        }
+        assert!(actual.data() == expected.data(), "spill at ({x}, {y}), {w}x{h}");
+    }
+}
+
 impl Panels {
+    fn invalidate(&mut self, groups: [bool; 2]) {
+        if groups[0] || groups[1] {
+            self.dirty[0] |= groups[0];
+            self.dirty[1] |= groups[1];
+            for (layer,changed) in self.resting.iter_mut().zip(groups) {
+                if changed {layer.stamp=None;}
+            }
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    /// 歌曲时间、进度和歌词依赖真实媒体时钟，不能因关闭波形动效而冻结。
+    pub(super) fn refresh_progress(&mut self) {
+        if self.inside {
+            self.invalidate([true,false]);
+        }
+    }
+
     pub fn ambient(&self)->[u8;4] {
         let m=&self.motion;
         if m.ambient<=0. {return [0;4];}
@@ -367,6 +529,12 @@ impl Panels {
         self.target_edge=next;
     }
     pub fn lift(&self)->f32 {self.motion.lift}
+
+    /// 悬停触发独立于持续动画帧率，低帧率时也在约定时刻开始展开。
+    pub(super) fn remaining_dwell(&self) -> Option<std::time::Duration> {
+        (self.inside && self.media.is_some() && self.motion.dwell < 0.36)
+            .then(|| std::time::Duration::from_secs_f32(0.36 - self.motion.dwell))
+    }
     pub fn skip(&mut self,b:Button) {
         if matches!(b,Previous|Next) {
             self.pending_skip=Some((std::time::Instant::now(),if b==Previous {-1.}else{1.}));
@@ -376,19 +544,23 @@ impl Panels {
         let t=unsafe{windows::Win32::System::SystemInformation::GetLocalTime()};
         let now=(t.wMonth,t.wDay,t.wHour,t.wMinute,crate::menubar::power(),crate::menubar::dock_net());
         if self.status==Some(now){return false}
-        self.status=Some(now);self.status_ink=None;self.revision=self.revision.wrapping_add(1);true
+        self.status=Some(now);self.status_ink=None;self.invalidate([false,true]);true
     }
 
     pub fn resize(&mut self,target:[bool;4],dt:f32,reduce:bool)->bool{
         let Some(widths)=self.widths.as_mut()else{return false};
         let mut changed=false;
         for (x,on) in widths.iter_mut().zip(target){changed|=approach(x,on,if reduce{0.}else{(-dt*23.).exp()});}
-        if changed{self.revision=self.revision.wrapping_add(1)}else{self.widths=None}
+        if changed{self.invalidate([false,true])}else{self.widths=None}
         changed
     }
     pub fn wing(&self)->f32 {self.motion.wing}
     pub fn point(&mut self,p:Option<(usize,f32,f32)>) {
-        if self.pointer!=p {self.pointer=p;self.revision=self.revision.wrapping_add(1);}
+        if self.pointer!=p {
+            let affected = |i| self.pointer.is_some_and(|v|v.0==i) || p.is_some_and(|v|v.0==i);
+            self.invalidate([affected(0),affected(1)]);
+            self.pointer=p;
+        }
     }
 
     // Finite transitions settle independently of playback cadence.
@@ -396,17 +568,17 @@ impl Panels {
         let m=&mut self.motion;
         let playing=self.media.as_ref().is_some_and(|x|x.playing);
         let smooth=if reduce {0.} else {(-dt*18.).exp()};
-        let mut changed=approach(&mut m.play,playing,smooth);
+        let mut player=approach(&mut m.play,playing,smooth);
         let art=self.media.as_ref().is_some_and(|s|s.art.is_some());
-        changed|=approach(&mut m.ambient,art,if reduce {0.}else{(-dt*7.).exp()});
+        player|=approach(&mut m.ambient,art,if reduce {0.}else{(-dt*7.).exp()});
         if m.tint>0. {
             m.tint=if reduce {0.}else{(m.tint-dt*1.55).max(0.)};
-            changed=true;
+            player=true;
         }
-        changed|=approach(&mut m.controls,self.inside,smooth);
+        player|=approach(&mut m.controls,self.inside,smooth);
         let inside=self.inside && self.media.is_some();
         m.dwell=if inside {(m.dwell+dt).min(0.36)}else{0.};
-        changed|=inside && m.dwell<0.36;
+        let waiting=inside && m.dwell<0.36;
         let target=if inside && (reduce || m.dwell>=0.36) {1.}else{0.};
         if m.lift!=target || m.speed!=0. {
             let delta=m.lift-target;
@@ -418,9 +590,10 @@ impl Panels {
                 m.lift=target;
                 m.speed=0.;
             }
-            changed=true;
+            player=true;
         }
         // Analytic damped spring: preserve velocity through direction reversals.
+        let mut actions=false;
         let goal=if self.pointer.is_some_and(|p|p.0==1) {1.}else{0.};
         if m.wing!=goal || m.velocity!=0. {
             let delta=m.wing-goal;
@@ -432,47 +605,49 @@ impl Panels {
                 m.wing=goal;
                 m.velocity=0.;
             }
-            changed=true;
+            actions=true;
         }
         let prev=m.hold;
         m.hold=if hover==Some(Lock) && press==Some(Lock) {
             if reduce {1.}else{(prev+dt*1.65).min(1.)}
         }else{0.};
-        changed|=m.hold!=prev;
-        if m.love>0. {m.love=if reduce {0.}else{(m.love-dt*2.3).max(0.)};changed=true;}
+        actions|=m.hold!=prev;
+        if m.love>0. {m.love=if reduce {0.}else{(m.love-dt*2.3).max(0.)};player=true;}
+        let mut changed=[player,actions];
         for (i,(x,y,alpha)) in self.lights.iter_mut().enumerate() {
             let target=self.pointer.filter(|p|p.0==i);
             if let Some((_,tx,ty))=target {
                 for (val,to) in [(x,tx),(y,ty)] {
                     if *val!=to {
                         *val=if *alpha==0. || (*val-to).abs()<0.08 {to}else{to+(*val-to)*smooth*smooth};
-                        changed=true;
+                        changed[i]=true;
                     }
                 }
             }
-            changed|=approach(alpha,target.is_some(),if target.is_none() && !reduce {(-dt*10.).exp()}else{smooth});
+            changed[i]|=approach(alpha,target.is_some(),if target.is_none() && !reduce {(-dt*10.).exp()}else{smooth});
         }
-        for (v,goal) in self.edge.iter_mut().zip(self.target_edge) {
+        for (i,(v,goal)) in self.edge.iter_mut().zip(self.target_edge).enumerate() {
             if *v!=goal {
                 *v=if reduce || (*v-goal).abs()<0.005 {goal}else{goal+(*v-goal)*smooth};
-                changed=true;
+                changed[i]=true;
             }
         }
         for i in 0..8 {
             let hot=hover.is_some_and(|b|b as usize==i);
 
-            changed|=approach(&mut m.hot[i],hot,smooth);
-            changed|=approach(&mut m.press[i],hot && press==hover,smooth*smooth);
+            let group=usize::from(i>=Desktop as usize && i!=Heart as usize);
+            changed[group]|=approach(&mut m.hot[i],hot,smooth);
+            changed[group]|=approach(&mut m.press[i],hot && press==hover,smooth*smooth);
         }
         if m.reveal>0. {
             let d=if reduce {2.}else{dt};
             m.reveal=(m.reveal-d*2.8).max(0.);
 
-            changed=true;
+            changed[0]=true;
         }
         if m.reveal==0. {self.previous=None;self.outgoing=None;}
-        if changed {self.revision=self.revision.wrapping_add(1);}
-        changed && !reduce
+        self.invalidate(changed);
+        (changed[0] || changed[1] || waiting) && !reduce
     }
 
     pub fn sync(&mut self, hwnd:windows::Win32::Foundation::HWND, want:bool) {
@@ -483,9 +658,9 @@ impl Panels {
         }
         if want {
             let last=self.track;
+            if !crate::widget_data::song_changed(last) {return}
             let liked=self.media.as_ref().and_then(|s|s.liked);
             let old_art=self.media.as_ref().and_then(|s|s.art.clone());
-            if !crate::widget_data::song_changed(last) {return}
             let old=self.media.clone();
             crate::widget_data::dock_song(&mut self.track,&mut self.media);
             if last!=self.track {
@@ -517,13 +692,44 @@ impl Panels {
 
     pub fn ready(&self)->bool { self.motion.controls>0.48 }
 
-    pub fn clear(&mut self) {self.caption_key=None;self.mini=None;self.layers=[None,None];self.status_ink=None;self.caption=None;self.outgoing=None;self.previous=None;self.detail=None;}
+    pub fn clear(&mut self) {
+        self.caption_key=None;self.mini=None;self.layers=[None,None];self.status_ink=None;
+        self.caption=None;self.outgoing=None;self.previous=None;self.detail=None;
+        self.cover_cache=CoverCache::default();
+        self.release_resting();
+    }
+
+    pub(super) fn release_resting(&mut self) {
+        self.resting=Default::default();
+    }
 
     pub fn draw(&mut self, layout:Layout, pm:&mut PixmapMut, base:Transform, dpi:f32,
                 scene:Option<(&Pixmap,f32,f32)>, generation:u64,tint:Tint) {
+        let previous=self.layers.each_ref().map(|v|v.as_ref().map(|v|v.0));
         self.prepare(layout,base,dpi,scene,generation,tint);
-        self.composite(layout,pm,dpi,2);
-        self.last_composite=Some(self.revision);
+        let mut redraw=[true;2];
+        let mut save=[None;2];
+        for (i,layer) in self.layers.iter().enumerate() {
+            let Some((key,_,_,_))=layer else{continue;};
+            // 展开和收起时持续更新真实时间、进度与歌词，不缓存动态内容。
+            if previous[i]!=Some(*key) || self.dirty[i] || (i==0 && (self.inside || layout.rise>0.)) {continue;}
+            let Some(rect)=key.dirty_rect(i==0,pm.width(),pm.height()) else{continue;};
+            if !RestingGroup::can_reuse(pm,rect) {continue;}
+            let frame=GroupFrame{glass:*key,bounds:rect,beat:if i==0 {self.beat} else {0}};
+            if self.resting[i].restore(pm,frame) {
+                redraw[i]=false;
+            } else {
+                save[i]=Some(frame);
+            }
+        }
+        self.composite_groups(layout,pm,dpi,redraw);
+        for (i,entry) in save.into_iter().enumerate() {
+            if let Some(frame)=entry {
+                self.resting[i].capture(pm,frame);
+            }
+        }
+        self.dirty=[false;2];
+        self.painted_beat=self.beat;
     }
 
     fn prepare(&mut self,layout:Layout,base:Transform,dpi:f32,scene:Option<(&Pixmap,f32,f32)>,generation:u64,tint:Tint) {
@@ -541,8 +747,10 @@ impl Panels {
             if w<1. {self.layers[idx]=None;continue;}
             let key=Key{x:at.x.round() as i32,y:at.y.round() as i32,w:(w*dpi).round() as u32,
                 h:(h*dpi).round() as u32,dpi:dpi.to_bits(),extra:extra.to_bits(),scene:generation,
+                scene_origin:scene.map(|(_,x,y)|(x.to_bits(),y.to_bits())),
                 track:if idx==0 {self.track}else{0},tint};
             if self.layers[idx].as_ref().is_none_or(|(old,_,_,_)| *old!=key) {
+                self.layers[idx]=None;
                 let radius=(h*0.48).min(30.);
                 let mut panel=scene.and_then(|(bg,ox,oy)| {
                     gfx::dock_glass(bg,0.,0.,key.w as f32,key.h as f32,radius*dpi,gfx::dock_band(h)*dpi,
@@ -577,12 +785,16 @@ impl Panels {
                 if idx==0 {
                     let h=layout.height as f32;
                     let tag=(key.track,key.w,key.dpi,h.to_bits(),label_dark);
-                    if self.caption_key!=Some(tag) || self.media.as_ref().is_some_and(|m|m.art.is_none()) {
+                    // 没有封面时音符烘在玻璃上，标题和歌手仍可跨高度复用。
+                    if extra>0. && self.media.as_ref().is_some_and(|m|m.art.is_none()) {
+                        music_placeholder(&mut p,h,dpi);
+                    }
+                    if self.caption_key!=Some(tag) {
                         self.caption_key=Some(tag);
                         self.detail=None;
                         self.caption=self.media.as_ref().filter(|_|extra>0.).and_then(|song|{
                             let mut text=Pixmap::new(key.w,(h*dpi).round() as u32)?;
-                            metadata(&mut text,&mut p,song,w-if crate::widget_data::netease(&song.source){h*0.84}else{12.},h,dpi,label_dark);
+                            metadata(&mut text,song,w-if crate::widget_data::netease(&song.source){h*0.84}else{12.},h,dpi,label_dark);
                             Some(text)
                         });
                     }
@@ -595,42 +807,57 @@ impl Panels {
     pub fn refresh_controls(&mut self,layout:Layout,surface:&mut gfx::Surface,
                             hwnd:windows::Win32::Foundation::HWND,dpi:f32,
                             scene:Option<(&Pixmap,f32,f32)>,generation:u64,tint:Tint)->bool {
-        use windows::Win32::Foundation::RECT;
-        if self.layers[0].as_ref().is_none_or(|v|v.0.h!=((layout.height+layout.rise) as f32*dpi).round() as u32) {return false;}
-        let mut dirty=[RECT::default();2];
-        // Resize just the right glass. Clear the union so retracting never leaves a tail.
-        let old_width=self.layers[1].as_ref().map_or(0,|layer|layer.0.w);
-        let new_width=(layout.width(1) as f32*dpi).round() as u32;
-        if old_width!=new_width {
-            if scene.is_none() {return false;}
-            self.prepare(layout,Transform::from_scale(dpi,dpi),dpi,scene,generation,tint);
-            if !self.layers[1].as_ref().is_some_and(|l|l.0.w==new_width) {return false;}
-        }
-        let stride=surface.w as usize*4;
-        // Only the left group breathes. Pointer, press and reveal changes still
-        // invalidate both groups, even when they fall on the same tick as a beat.
-        let count=if new_width==0 || (old_width==new_width && self.last_composite==Some(self.revision)) {1}else{2};
-        for (idx,slot) in self.layers.iter().take(count).enumerate(){
-            let Some((k,_,_,_))=slot else{return false};
-            let width=if idx==1 {old_width.max(k.w)}else{k.w};
-            let r=RECT{left:k.x,top:k.y,right:k.x+width as i32,bottom:k.y+k.h as i32};
-            if r.left<0 || r.top<0 || r.right>surface.w as i32 || r.bottom>surface.h as i32 || k.dpi!=dpi.to_bits(){return false;}
-            dirty[idx]=r;
-            let bytes=surface.bytes();
-            for row in r.top..r.bottom {
-                let start=row as usize*stride+r.left as usize*4;
-                bytes[start..start+width as usize*4].fill(0);
-            }
-        }
-        self.composite(layout,&mut surface.pixmap(),dpi,count);
-        let ok=dirty.into_iter().take(count).all(|r|surface.present_dirty(hwnd,r));
-        self.last_composite=ok.then_some(self.revision);
-        ok
+        let Some(dirty)=self.repaint_groups(layout,surface,dpi,scene,generation,tint) else{return false};
+        dirty.into_iter().flatten().all(|r|surface.present_dirty(hwnd,r))
     }
 
+    /// 两侧面板的底图与内容独立更新。先检查全部新旧边界，场景失效或越界时回退整窗绘制。
+    fn repaint_groups(&mut self, layout:Layout, surface:&mut gfx::Surface, dpi:f32,
+                      scene:Option<(&Pixmap,f32,f32)>, generation:u64, tint:Tint) -> Option<[Option<RECT>;2]> {
+        let previous=self.layers.each_ref().map(|layer|layer.as_ref().map(|v|v.0));
+        let origin=scene.map(|(_,x,y)|(x.to_bits(),y.to_bits()));
+        if previous==[None,None] || previous.iter().flatten().any(|key|
+            key.dpi!=dpi.to_bits() || key.scene!=generation || key.scene_origin!=origin || key.tint!=tint
+        ) {return None;}
+
+        self.prepare(layout,Transform::from_scale(dpi,dpi),dpi,scene,generation,tint);
+        let mut changed=self.dirty;
+        changed[0]|=self.painted_beat!=self.beat;
+        let mut dirty=[None;2];
+        for (i,layer) in self.layers.iter().enumerate() {
+            let next=layer.as_ref().map(|v|v.0);
+            if next.is_none() && !(i==0 && layout.solo) && layout.width(i)>=1. {return None;}
+            changed[i]|=previous[i]!=next;
+            if !changed[i] {continue;}
+            // 收起播放器或快捷按钮时原来的像素也要清除，两个面板之间的 Dock 不动。
+            for key in [previous[i],next].into_iter().flatten() {
+                let rect=key.dirty_rect(i==0,surface.w,surface.h)?;
+                dirty[i]=Some(dirty[i].map_or(rect,|old:RECT| RECT {
+                    left:old.left.min(rect.left), top:old.top.min(rect.top),
+                    right:old.right.max(rect.right), bottom:old.bottom.max(rect.bottom),
+                }));
+            }
+        }
+        let stride=surface.w as usize*4;
+        let bytes=surface.bytes();
+        for rect in dirty.iter().flatten() {
+            for row in control_rows(bytes,stride,*rect) {row.fill(0);}
+        }
+        self.composite_groups(layout,&mut surface.pixmap(),dpi,changed);
+        self.dirty=[false;2];
+        self.painted_beat=self.beat;
+        Some(dirty)
+    }
+
+    #[cfg(test)]
     fn composite(&mut self,layout:Layout,pm:&mut PixmapMut,dpi:f32,count:usize){
+        self.composite_groups(layout,pm,dpi,[count>0,count>1]);
+    }
+
+    fn composite_groups(&mut self,layout:Layout,pm:&mut PixmapMut,dpi:f32,changed:[bool;2]){
         let h=layout.height as f32;
-        for (idx,(_,buttons)) in layout.groups().into_iter().take(count).enumerate() {
+        for (idx,(_,buttons)) in layout.groups().into_iter().enumerate() {
+            if !changed[idx] {continue;}
             if idx==0 && layout.solo {continue;}
             let pitch=layout.spacing(idx) as f32;
             let extra=if idx==0 {layout.extra as f32}else{0.};
@@ -687,24 +914,25 @@ impl Panels {
             if extra>0. {
                 if let Some(song)=&self.media {
                     let glow=m.controls;
+                    let has_heart=crate::widget_data::netease(&song.source);
                     let visible=(1.-glow*1.35).max(0.)*(1.-open);
                     let dir=if m.direction<0. {-1.}else{1.};
                     let fade=self.outgoing.as_ref().filter(|old|old.width()==k.w && old.height()==(h*dpi).round() as u32)
                         .map_or(0.,|_|m.reveal*m.reveal*(3.-2.*m.reveal));
                     if let Some(text)=self.outgoing.as_ref().filter(|_|fade*visible>0.) {
-                        pm.draw_pixmap(k.x-(dir*10.*dpi*(1.-fade)) as i32,k.y-(glow*13.*dpi).round() as i32,text.as_ref(),
-                            &PixmapPaint{opacity:visible*fade,..Default::default()},Transform::identity(),None);
+                    draw_text_layer(pm,text,k.x-(dir*10.*dpi*(1.-fade)) as i32,
+                        k.y-(glow*13.*dpi).round() as i32,visible*fade);
                     }
                     if let Some(text)=self.caption.as_ref().filter(|_|visible>0.) {
-                        let paint=PixmapPaint{opacity:visible*(1.-fade),..Default::default()};
-                        pm.draw_pixmap(k.x+(dir*10.*dpi*fade) as i32,k.y-(glow*13.*dpi).round() as i32,text.as_ref(),&paint,Transform::identity(),None);
+                    draw_text_layer(pm,text,k.x+(dir*10.*dpi*fade) as i32,
+                        k.y-(glow*13.*dpi).round() as i32,visible*(1.-fade));
                     }
                     if glow>0.08 && h>=43. && open<1. {
                         let progress=crate::widget_data::dock_progress(song);
                         let line=progress.as_ref().map_or(0,|v|v.2);
                         let reveal=((glow-0.08)/0.92).clamp(0.,1.)*(1.-open);
                         let x=h+6.;
-                        let width=w-x-if crate::widget_data::netease(&song.source){h*0.86}else{16.};
+                        let width=w-x-if has_heart{h*0.86}else{16.};
                         if self.detail.as_ref().is_none_or(|v|v.0!=line) {
                             let text=progress.as_ref().and_then(|v|v.1.get(line.checked_sub(1)?))
                                 .map(|v|v.1.as_str()).filter(|s|!s.is_empty()).unwrap_or(&song.title);
@@ -714,7 +942,7 @@ impl Panels {
                             }
                         }
                         if let Some((_,p))=&self.detail {
-                            pm.draw_pixmap(k.x,k.y,p.as_ref(),&PixmapPaint{opacity:reveal,..Default::default()},Transform::identity(),None);
+                            draw_text_layer(pm,p,k.x,k.y,reveal);
                         }
                         if let Some((pos,_,_))=progress {
                             let c=if *label_dark {16}else{255};
@@ -753,8 +981,7 @@ impl Panels {
                         }
                         if let Some((_,text))=&self.mini {
                             let t=(1.-r*1.16).clamp(0.,1.);
-                            pm.draw_pixmap(k.x+(dir*12.*dpi*(1.-t)) as i32,k.y,text.as_ref(),
-                                &PixmapPaint{opacity:t*open*open,..Default::default()},Transform::identity(),None);
+                            draw_text_layer(pm,text,k.x+(dir*12.*dpi*(1.-t)) as i32,k.y,t*open*open);
                         }
                         if end==0 && rise+h>113. {
                             // Playback indicator only. Never invent duration or position.
@@ -782,14 +1009,17 @@ impl Panels {
                         }
                     }
                     if let Some(old)=&self.previous {
-                        cover(pm,tf.pre_translate(art_x-dir*side*0.22*(1.-mix),center).pre_rotate(-dir*9.*(1.-mix)),old,side*(0.66+0.34*mix),mix);
+                        cover(pm,tf.pre_translate(art_x-dir*side*0.22*(1.-mix),center).pre_rotate(-dir*9.*(1.-mix)),old,side*(0.66+0.34*mix),mix,None);
                     }
                     if let Some(art)=&song.art {
                         let bounce=(r*std::f32::consts::TAU).sin()*0.034;
-                        cover(pm,tf.pre_translate(art_x+dir*side*0.24*mix,center).pre_rotate(dir*8.*mix),art,side*(1.-0.29*mix+bounce),1.-mix);
+                        let stable=r==0. && (m.play==1. || m.play==0.) && (glow==0. || glow==1.)
+                            && (rise==0. || layout.lift(1.).rise==layout.rise);
+                        let cache=if stable {self.cover_cache.for_art(art)} else {None};
+                        cover(pm,tf.pre_translate(art_x+dir*side*0.24*mix,center).pre_rotate(dir*8.*mix),art,side*(1.-0.29*mix+bounce),1.-mix,cache);
                     }
                     let center=h*0.5+rise;
-                    if crate::widget_data::netease(&song.source) {
+                    if has_heart {
                         let hot=m.hot[Heart as usize];
                         let press=m.press[Heart as usize];
                         let badge=1.-glow;
@@ -1045,7 +1275,64 @@ fn cover_stays_inside_capsule_during_track_change() {
     }
 }
 
-fn cover(pm:&mut PixmapMut,tf:Transform,art:&Pixmap,side:f32,opacity:f32) {
+/// 仅在封面完全不透明且停稳时缓存内部像素。圆角、阴影和透明封面仍用本帧的玻璃背景混合。
+#[derive(Default)]
+struct CoverCache {
+    source: std::sync::Weak<Pixmap>,
+    opaque: bool,
+    interior: Option<CoverInterior>,
+}
+
+impl CoverCache {
+    fn for_art(&mut self, art:&std::sync::Arc<Pixmap>) -> Option<&mut Option<CoverInterior>> {
+        if self.source.as_ptr()!=std::sync::Arc::as_ptr(art) {
+            self.source=std::sync::Arc::downgrade(art);
+            self.interior=None;
+            self.opaque=art.data().chunks_exact(4).all(|p|p[3]==255);
+        }
+        self.opaque.then_some(&mut self.interior)
+    }
+}
+
+struct CoverInterior {
+    transform: Transform,
+    side: f32,
+    origin: (i32,i32),
+    pixels: Pixmap,
+    rim: tiny_skia::Path,
+}
+
+impl CoverInterior {
+    fn capture(pm:&mut PixmapMut, path:&tiny_skia::Path, transform:Transform, side:f32) -> Option<Self> {
+        if transform.kx!=0. || transform.ky!=0. {return None;}
+        let shape=path.clone().transform(transform)?;
+        let rect=shape.bounds();
+        // 圆角半径为短边的 13%。内缩半个半径并留出抗锯齿边缘，内部矩形严格对齐目标像素。
+        let pad=rect.width().min(rect.height())*0.065+1.;
+        let x=(rect.left()+pad).ceil() as i32;
+        let y=(rect.top()+pad).ceil() as i32;
+        let right=(rect.right()-pad).floor() as i32;
+        let bottom=(rect.bottom()-pad).floor() as i32;
+        let (w,h)=(right-x,bottom-y);
+        if x<0 || y<0 || right>pm.width() as i32 || bottom>pm.height() as i32 ||
+            !(8..=256).contains(&w) || !(8..=256).contains(&h) {return None;}
+        let mut outline=PathBuilder::new();
+        outline.push_path(&shape);
+        outline.push_rect(tiny_skia::Rect::from_xywh(x as f32,y as f32,w as f32,h as f32)?);
+        let rim=outline.finish()?;
+        let mut pixels=Pixmap::new(w as u32,h as u32)?;
+        let stride=pm.width() as usize*4;
+        let data=pm.data_mut();
+        for (j,row) in pixels.data_mut().chunks_exact_mut(w as usize*4).enumerate() {
+            let start=(y as usize+j)*stride+x as usize*4;
+            row.copy_from_slice(&data[start..start+w as usize*4]);
+        }
+        Some(Self{transform,side,origin:(x,y),pixels,rim})
+    }
+}
+
+fn cover(pm:&mut PixmapMut,tf:Transform,art:&Pixmap,side:f32,opacity:f32,cache:Option<&mut Option<CoverInterior>>) {
+    if opacity<=0. {return;}
     let (w,h)=(art.width() as f32,art.height() as f32);
     let k=side/w.max(h);
     let pattern=Transform::from_row(k,0.,0.,k,-w*k*0.5,-h*k*0.5);
@@ -1054,25 +1341,71 @@ fn cover(pm:&mut PixmapMut,tf:Transform,art:&Pixmap,side:f32,opacity:f32) {
         paint.set_color(Color::from_rgba8(0,0,0,(65.*opacity) as u8));
         pm.fill_path(&path,&paint,FillRule::Winding,tf.pre_translate(0.,1.3),None);
         paint.shader=Pattern::new(art.as_ref(),SpreadMode::Pad,FilterQuality::Bicubic,opacity,pattern);
-        pm.fill_path(&path,&paint,FillRule::Winding,tf,None);
+        if let Some(saved)=cache.as_deref().and_then(Option::as_ref).filter(|s|s.transform==tf && s.side==side) {
+            paint.shader.transform(tf);
+            pm.fill_path(&saved.rim,&paint,FillRule::EvenOdd,Transform::identity(),None);
+            gfx::blit_over(pm,&saved.pixels,saved.origin.0,saved.origin.1);
+        } else {
+            pm.fill_path(&path,&paint,FillRule::Winding,tf,None);
+            if let Some(slot)=cache {
+                *slot=CoverInterior::capture(pm,&path,tf,side);
+            }
+        }
         paint.set_color(Color::from_rgba8(255,255,255,(55.*opacity) as u8));
         pm.stroke_path(&path,&paint,&Stroke{width:0.72,..Default::default()},tf,None);
     }
 }
 
-fn metadata(dst:&mut Pixmap,plate:&mut Pixmap,m:&crate::widget_data::Media,extra:f32,h:f32,d:f32,dark:bool) {
+/// 已栅格化的文字只做整数平移和淡入淡出。完全显示时走稀疏合成，过渡时跳过透明像素，
+/// 对其余像素保留与原浮点 SourceOver 一致的运算顺序和舍入。
+fn draw_text_layer(dst:&mut PixmapMut, text:&Pixmap, x:i32, y:i32, opacity:f32) {
+    if opacity <= 0. { return; }
+    if x < 0 || y < 0 {
+        // 负原点裁剪时 tiny-skia 会延展另一端的边缘采样，交给原绘制路径处理。
+        let paint=tiny_skia::PixmapPaint{opacity,..Default::default()};
+        dst.draw_pixmap(x,y,text.as_ref(),&paint,Transform::identity(),None);
+        return;
+    }
+    let (dw,dh)=(dst.width() as i32,dst.height() as i32);
+    if x>=dw || y>=dh {return;}
+    if opacity >= 1. {
+        gfx::blit_over(dst,text,x,y);
+        return;
+    }
+    let (sw,sh)=(text.width() as i32,text.height() as i32);
+    let data=dst.data_mut();
+    let span=(dw-x).min(sw) as usize*4;
+    const UNIT:f32=1./255.;
+    for row in 0..(dh-y).min(sh) {
+        let from=(row*sw) as usize*4;
+        let to=((y+row)*dw+x) as usize*4;
+        let source=text.data()[from..from+span].chunks_exact(4);
+        let target=data[to..to+span].chunks_exact_mut(4);
+        for (s,d) in source.zip(target) {
+            if s[3]==0 {continue;}
+            let under=1.-s[3] as f32*UNIT*opacity;
+            for (src,dst) in s.iter().zip(d) {
+                let value=*dst as f32*UNIT*under+*src as f32*UNIT*opacity;
+                *dst=(value*255.).round_ties_even() as u8;
+            }
+        }
+    }
+}
+
+fn music_placeholder(plate:&mut Pixmap,h:f32,d:f32) {
     let (cx,art_side)=art_box(h,0.,0.);
     let side=(art_side*d).round();
     let pad=((h*d-side)*0.5).round();
     let left=(cx*d-side*0.5).round();
-    if m.art.is_none() {
-        if let Some(path)=gfx::rrect(left,pad,side,side,side*0.13) {
-            let mut paint=Paint{anti_alias:true,..Default::default()};
-            paint.set_color(Color::from_rgba8(146,67,225,235));
-            plate.fill_path(&path,&paint,FillRule::Winding,Transform::identity(),None);
-            label(plate,"♪",left,side,pad+side*0.5,side*0.54,600,false,true);
-        }
+    if let Some(path)=gfx::rrect(left,pad,side,side,side*0.13) {
+        let mut paint=Paint{anti_alias:true,..Default::default()};
+        paint.set_color(Color::from_rgba8(146,67,225,235));
+        plate.fill_path(&path,&paint,FillRule::Winding,Transform::identity(),None);
+        label(plate,"♪",left,side,pad+side*0.5,side*0.54,600,false,true);
     }
+}
+
+fn metadata(dst:&mut Pixmap,m:&crate::widget_data::Media,extra:f32,h:f32,d:f32,dark:bool) {
     let x=((h+5.)*d).round();
     let limit=(extra*d-x-3.*d).max(1.);
     let two=h>=43. && !m.artist.trim().is_empty();
@@ -1105,8 +1438,8 @@ fn label(dst:&mut Pixmap,text:&str,x:f32,max:f32,cy:f32,size:f32,weight:i32,dark
         img=short;
     }
     let xx=if center{x+0.5*(max-img.width() as f32)}else{x};
-    let paint=PixmapPaint{opacity:if weight<500{0.78}else{1.},..Default::default()};
-    dst.draw_pixmap(xx.round() as i32,(cy-img.height() as f32/2.).round() as i32,img.as_ref(),&paint,Transform::identity(),None);
+    draw_text_layer(&mut dst.as_mut(),&img,xx.round() as i32,(cy-img.height() as f32/2.).round() as i32,
+        if weight<500{0.78}else{1.});
 }
 
 fn glyph(pm:&mut PixmapMut,tf:Transform,b:Button,ink:&Paint,t:f32) {
@@ -1413,6 +1746,16 @@ fn wing_retraction_matches_full_pixels() {
 }
 
 #[test]
+fn shortcut_margins_and_revealing_buttons_keep_the_panel_active_without_clicking() {
+    let layout = Layout::new(1600., 94., 60., 350.).unwrap().extend(0.35);
+    for x in [layout.right + 2., layout.right + 6. + 2.3 * layout.pitch] {
+        assert_eq!(layout.hit(x, layout.cy), None);
+        assert_eq!(layout.light_at(x, layout.cy).map(|p| p.0), Some(1));
+    }
+    assert!(layout.light_at(layout.right - 1., layout.cy).is_none());
+}
+
+#[test]
 fn extra_actions_follow_visible_glass() {
     let p=Layout::new(1920.,80.,61.,320.).unwrap();
     for (i,btn) in [Desktop,Overview,Snip,Lock].into_iter().enumerate() {
@@ -1515,6 +1858,192 @@ fn dwell_reverses_and_rests() {
     p.media=None;
     p.advance(0.016,None,None,true);
     assert_eq!(p.lift(),0.);
+}
+
+#[cfg(test)]
+mod repaint_tests {
+    use super::*;
+    use tiny_skia::PixmapPaint;
+
+    #[test]
+    fn cached_cover_keeps_bicubic_edges_over_changing_backgrounds() {
+        let mut artwork=Pixmap::new(96,96).unwrap();
+        for (i,p) in artwork.data_mut().chunks_exact_mut(4).enumerate() {
+            p.copy_from_slice(&[(i*3) as u8,(i/96) as u8,(i*17) as u8,255]);
+        }
+        let art=std::sync::Arc::new(artwork);
+        let mut cache=CoverCache::default();
+        for dpi in [1.0,1.25,1.5,2.] {
+            for side in [43.375,61.] {
+                let tf=Transform::from_scale(dpi,dpi).pre_translate(47.25,61.31);
+                for base in [[30,52,131,233],[124,220,6,235],[52,59,66,255]] {
+                    let mut expected=Pixmap::new(188,211).unwrap();
+                    expected.fill(Color::from_rgba8(base[0],base[1],base[2],base[3]));
+                    let mut actual=expected.clone();
+                    cover(&mut expected.as_mut(),tf,&art,side,1.,None);
+                    cover(&mut actual.as_mut(),tf,&art,side,1.,cache.for_art(&art));
+                    let mismatch=expected.data().iter().zip(actual.data()).position(|(a,b)|a!=b);
+                    assert_eq!(mismatch,None,"dpi={dpi}, side={side}");
+                    assert!(cache.interior.is_some());
+                }
+            }
+        }
+        let transparent=std::sync::Arc::new(Pixmap::new(96,96).unwrap());
+        assert!(cache.for_art(&transparent).is_none());
+        assert!(cache.interior.is_none());
+    }
+
+    #[test]
+    fn fading_text_matches_the_original_compositor_when_clipped() {
+        let mut text=Pixmap::new(155,57).unwrap();
+        for (i,p) in text.data_mut().chunks_exact_mut(4).enumerate() {
+            let a=(i%256) as u8;
+            p.copy_from_slice(&[a/3,a/2,a,a]);
+        }
+        let mut base=Pixmap::new(178,73).unwrap();
+        for (i,p) in base.data_mut().chunks_exact_mut(4).enumerate() {
+            let a=(i%257) as u8;
+            p.copy_from_slice(&[a,a/5,a/9,a]);
+        }
+        for (x,y) in [(-16,8),(6,-9),(98,68),(12,11)] {
+            for opacity in [0.,0.05,0.28,0.5,0.75,0.96,1.] {
+                let mut reference=base.clone();
+                let mut actual=base.clone();
+                reference.draw_pixmap(x,y,text.as_ref(),&PixmapPaint{opacity,..Default::default()},Transform::identity(),None);
+                draw_text_layer(&mut actual.as_mut(),&text,x,y,opacity);
+                assert!(reference.data()==actual.data(),"offset=({x},{y}), opacity={opacity}");
+            }
+        }
+    }
+
+    #[test]
+    fn transmission_spans_match_per_pixel_rim_strength() {
+        for (width,height) in [(3,19),(81,61),(400,101),(632,310)] {
+            let mut actual=Pixmap::new(width,height).unwrap();
+            for (i,p) in actual.data_mut().chunks_exact_mut(4).enumerate() {
+                let a=i as u8;
+                p.copy_from_slice(&[a,a/2,a/3,a]);
+            }
+            let mut reference=actual.clone();
+            transmit(&mut actual);
+            for (i,p) in reference.data_mut().chunks_exact_mut(4).enumerate() {
+                let (x,y)=(i as u32%width,i as u32/width);
+                let u=x.min(width-1-x) as f32/height as f32*6.;
+                let v=y.min(height-1-y) as f32/height as f32*6.;
+                let t=u.min(v).min(1.);
+                let gain=246-(36.*t*t*(3.-2.*t)) as u16;
+                for c in p {*c=((*c as u16*gain+128)>>8) as u8;}
+            }
+            assert!(actual.data()==reference.data(),"{width}x{height}");
+        }
+    }
+
+    fn player() -> Panels {
+        let mut panel = preview_player();
+        panel.motion.play = 1.;
+        panel.motion.controls = 1.;
+        panel.motion.ambient = 1.;
+        panel
+    }
+
+    #[test]
+    fn resting_controls_reuse_only_current_ink_on_a_clear_destination() {
+        let layout=Layout::new(1000.,114.,61.,390.).unwrap().expanded(true);
+        let mut panel=player();
+        panel.motion.controls=0.;
+        let mut scene=Pixmap::new(1000,180).unwrap();
+        scene.fill(Color::from_rgba8(44,90,155,255));
+        let background=Some((&scene,0.,0.));
+        let mut reference=Pixmap::new(1000,180).unwrap();
+        for pass in 0..3 {
+            let mut frame=Pixmap::new(1000,180).unwrap();
+            panel.draw(layout,&mut frame.as_mut(),Transform::identity(),1.,background,1,None);
+            if pass==0 {reference=frame;} else {assert!(frame.data()==reference.data());}
+        }
+        assert!(panel.resting.iter().all(|s|s.stamp.is_some()));
+        let mut tinted=Pixmap::new(1000,180).unwrap();
+        tinted.fill(Color::from_rgba8(84,77,12,234));
+        let mut full=tinted.clone();
+        panel.composite(layout,&mut full.as_mut(),1.,2);
+        panel.draw(layout,&mut tinted.as_mut(),Transform::identity(),1.,background,1,None);
+        assert!(full.data()==tinted.data());
+        panel.beat=31;
+        let mut next=Pixmap::new(1000,180).unwrap();
+        let mut expected=next.clone();
+        panel.composite(layout,&mut expected.as_mut(),1.,2);
+        panel.draw(layout,&mut next.as_mut(),Transform::identity(),1.,background,1,None);
+        assert!(expected.data()==next.data() && expected.data()!=reference.data());
+        panel.point(Some((1,11.,17.)));
+        assert!(panel.resting[0].stamp.is_some() && panel.resting[1].stamp.is_none());
+        panel.release_resting();
+        assert!(panel.resting.iter().all(|s|s.pixels.is_empty()));
+    }
+
+    #[test]
+    fn retracting_hot_action_clears_the_previous_halo() {
+        let layout=Layout::new(1000.,64.,61.,350.).unwrap();
+        let mut panels=Panels::default();
+        panels.motion.hot[Lock as usize]=0.92;
+        let mut surface=gfx::Surface::new(1000,110).unwrap();
+        surface.bytes().fill(0);
+        panels.draw(layout.extend(1.),&mut surface.pixmap(),Transform::identity(),1.,None,0,None);
+        for amount in [0.87,0.72,0.61,0.54,0.41,0.25,0.] {
+            let step=layout.extend(amount);
+            panels.repaint_groups(step,&mut surface,1.,None,0,None).unwrap();
+            let mut full=Pixmap::new(1000,110).unwrap();
+            panels.composite(step,&mut full.as_mut(),1.,2);
+            assert!(surface.bytes()==full.data(),"wing={amount}");
+        }
+    }
+
+    #[test]
+    fn reversing_player_matches_full_pixels_at_mixed_dpi() {
+        for dpi in [1.0_f32, 1.25, 1.5, 2.] {
+            let (width, height) = ((1000. * dpi) as u32, (182. * dpi).round() as u32);
+            let layout = Layout::new(1000., 140., 61., 390.).unwrap().expanded(true);
+            let mut scene = Pixmap::new(width, height).unwrap();
+            for (i, pixel) in scene.data_mut().chunks_exact_mut(4).enumerate() {
+                pixel.copy_from_slice(&[(i / width as usize) as u8, 77, (i % 232) as u8, 255]);
+            }
+            let backdrop = Some((&scene, 0., 0.));
+            let mut surface = gfx::Surface::new(width, height).unwrap();
+            surface.bytes().fill(0);
+            let mut partial = player();
+            let mut full = player();
+            let scale = Transform::from_scale(dpi, dpi);
+            partial.draw(layout, &mut surface.pixmap(), scale, dpi, backdrop, 1, None);
+            for lift in [0.035, 0.36, 0.96, 1., 0.75, 0.23, 0.62, 0.08, 0.] {
+                let next = layout.lift(lift);
+                let regions = partial.repaint_groups(next, &mut surface, dpi, backdrop, 1, None).unwrap();
+                assert!(regions[0].is_some() && regions[1].is_none());
+                let mut expected = Pixmap::new(width, height).unwrap();
+                full.draw(next, &mut expected.as_mut(), scale, dpi, backdrop, 1, None);
+                assert!(surface.bytes() == expected.data(), "dpi={dpi}, lift={lift}");
+            }
+        }
+    }
+
+    #[test]
+    fn controls_keep_independent_damage_and_reject_stale_glass() {
+        let mut panel = player();
+        let layout = Layout::new(1000., 130., 61., 390.).unwrap().expanded(true);
+        let scene = Pixmap::new(1000, 180).unwrap();
+        let backdrop = Some((&scene, 0., 0.));
+        let mut surface = gfx::Surface::new(1000, 180).unwrap();
+        surface.bytes().fill(0);
+        panel.draw(layout, &mut surface.pixmap(), Transform::identity(), 1., backdrop, 5, None);
+        let wing = layout.extend(0.6);
+        let dirty = panel.repaint_groups(wing, &mut surface, 1., backdrop, 5, None).unwrap();
+        assert!(dirty[0].is_none() && dirty[1].is_some());
+        panel.beat = 1;
+        let dirty = panel.repaint_groups(layout, &mut surface, 1., backdrop, 5, None).unwrap();
+        assert!(dirty.iter().all(Option::is_some));
+        let before = surface.bytes().to_vec();
+        assert!(panel.repaint_groups(wing, &mut surface, 1., None, 5, None).is_none());
+        assert!(panel.repaint_groups(wing, &mut surface, 1., backdrop, 6, None).is_none());
+        assert!(panel.repaint_groups(wing, &mut surface, 1., backdrop, 5, Some((0, 1, 2, 3))).is_none());
+        assert_eq!(surface.bytes(), before.as_slice());
+    }
 }
 
 #[test]

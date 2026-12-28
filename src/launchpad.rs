@@ -6,6 +6,7 @@
 
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tiny_skia::Pixmap;
 use windows::core::w;
@@ -205,7 +206,35 @@ fn subsequence_span(n: &str, q: &str) -> Option<usize> {
 /// The caret blinks at this half period, as on macOS.
 pub(crate) const BLINK_MS: u128 = 530;
 /// Results fade and settle in this long after the search changes.
-pub(crate) const RESULTS_IN_MS: f32 = 200.0;
+pub(crate) const RESULTS_IN: Duration = Duration::from_millis(200);
+pub(crate) const RESULTS_IN_MS: f32 = RESULTS_IN.as_millis() as f32;
+
+/// 以同一指数曲线计算下一帧的位置和进入可忽略误差的时刻。
+/// 即使手动帧率很低，滚动和聚焦也能在终点主动唤醒并精确落位。
+#[derive(Clone, Copy)]
+pub(crate) struct Approach {
+    pub rate: f32,
+    pub tolerance: f32,
+}
+
+impl Approach {
+    pub fn deadline(self, last: Option<Instant>, from: f32, to: f32) -> Option<Instant> {
+        let distance = (from - to).abs();
+        if distance <= self.tolerance { return None; }
+        let remaining = (distance / self.tolerance).ln() / self.rate;
+        // 给浮点舍入留出余量，避免在截止时间边界反复唤醒。
+        Some(last.unwrap_or_else(Instant::now) + Duration::from_secs_f32(remaining) + Duration::from_millis(1))
+    }
+
+    pub fn at(self, from: f32, to: f32, elapsed: Duration, motion: bool) -> f32 {
+        if !motion { return to; }
+        let value = to + (from - to) * (-elapsed.as_secs_f32() * self.rate).exp();
+        if (value - to).abs() <= self.tolerance { to } else { value }
+    }
+}
+
+pub(crate) const SEARCH_FOCUS: Approach = Approach { rate: 16., tolerance: 0.001 };
+pub(crate) const TOUCH_END: Duration = Duration::from_millis(90);
 
 pub(crate) fn ease_out(t: f32) -> f32 {
     crate::gfx::reveal(t)
@@ -349,6 +378,7 @@ pub struct Launchpad {
     /// where the pages are, in pages (2.4 = 40% of the way from page 2 to page 3); eases to `page`
     pos: f32,
     page_velocity: f64,
+    page_end: Option<Instant>,
     /// a touchpad swipe in progress: the pages follow the fingers until they stop
     swipe: Option<Swipe>,
     /// the screen in DIPs
@@ -366,8 +396,6 @@ pub struct Launchpad {
 
 /// Wheel units of touchpad scrolling that move one whole page.
 const SWIPE_UNITS: f32 = 700.0;
-/// No touchpad input for this long means the fingers have lifted.
-const SWIPE_END_MS: u128 = 90;
 
 struct Swipe {
     /// the page the swipe began on
@@ -389,15 +417,26 @@ impl Launchpad {
 
     fn empty(apps: Vec<App>, motion: bool) -> Launchpad {
         Launchpad {
-            apps, query: String::new(), shown: Vec::new(), page: 0, sel: 0, wheel: 0, pos: 0.0, page_velocity: 0., swipe: None,
+            apps, query: String::new(), shown: Vec::new(), page: 0, sel: 0, wheel: 0, pos: 0.0, page_velocity: 0., page_end: None, swipe: None,
             screen: (1536.0, 864.0), last_tick: None, motion, focus: false, focus_t: 0.0,
             blink: std::time::Instant::now(), changed: None,
         }
     }
 
     fn pick_up(&mut self) {
-        self.apps = CATALOG.lock().map(|c| c.clone()).unwrap_or_default();
-        self.filter();
+        let Ok(catalog) = CATALOG.lock() else { return };
+        // 后台装入图标时只换像素，不清除当前翻页位置、触控速度和选中项。
+        let same_layout = self.apps.len() == catalog.len() && self.apps.iter().zip(catalog.iter())
+            .all(|(old, new)| old.spec == new.spec && old.name == new.name);
+        if same_layout {
+            for (old, new) in self.apps.iter_mut().zip(catalog.iter()) {
+                old.icon.clone_from(&new.icon);
+            }
+        } else {
+            self.apps.clone_from(&catalog);
+            drop(catalog);
+            self.filter();
+        }
     }
 
     fn filter(&mut self) {
@@ -420,6 +459,7 @@ impl Launchpad {
         self.sel = self.sel.min(self.shown.len().saturating_sub(1));
         self.pos = self.page as f32;
         self.page_velocity = 0.;
+        self.page_end = None;
         self.swipe = None;
     }
 
@@ -437,6 +477,7 @@ impl Launchpad {
 
     fn set_query(&mut self, q: String) {
         self.query = q;
+        if !self.focus { self.last_tick = Some(Instant::now()); }
         self.focus = true;
         self.blink = std::time::Instant::now();
         if self.motion {
@@ -454,12 +495,22 @@ impl Launchpad {
             return;
         }
         self.page = p;
+        self.swipe = None;
         if self.motion {
-            self.last_tick = None;
+            let now = Instant::now();
+            self.last_tick = Some(now);
+            self.page_end = Some(self.page_settle_time(now));
         } else {
             self.pos = p as f32;
             self.page_velocity = 0.;
+            self.page_end = None;
         }
+    }
+
+    /// 单页在约 12 个阻尼时间常数内稳定。跨多页时根据剩余距离延长尾段。
+    fn page_settle_time(&self, start: Instant) -> Instant {
+        let distance = (self.page as f32 - self.pos).abs().max(1.);
+        start + Duration::from_secs_f32((12. + distance.ln()) / 30.)
     }
 
     /// Touchpad scroll (`d` in wheel units, positive = towards the next page): the pages follow it.
@@ -485,7 +536,7 @@ impl Launchpad {
         let over = if sw.raw < lo { sw.raw - lo } else if sw.raw > hi { sw.raw - hi } else { 0.0 };
         // Continuous resistance, with unit slope as the fingers cross the edge.
         self.pos = sw.raw.clamp(lo, hi) + over / (1.0 + 4.8 * over.abs());
-        self.last_tick = None;
+        self.page_end = None;
     }
 
     /// The fingers stopped: settle on the page they pulled to, or the next one if they flicked.
@@ -512,6 +563,7 @@ impl Launchpad {
         let distance = p as f32 - self.pos;
         self.page_velocity = (distance.signum() * (sw.vel * distance.signum())
             .clamp(0., (distance.abs()*30.).min(7.))) as f64;
+        self.page_end = Some(self.page_settle_time(sw.at + TOUCH_END));
     }
 
     fn turn(&mut self, d: i32) {
@@ -531,26 +583,25 @@ impl Launchpad {
         self.go(s / PER_PAGE);
     }
 
-    fn tick_pages(&mut self, now: std::time::Instant) {
-        // a touchpad sends nothing when the fingers lift, so a short silence ends the swipe
-        if self.swipe.as_ref().is_some_and(|s| s.at.elapsed().as_millis() > SWIPE_END_MS) {
+    fn tick_pages(&mut self, now: Instant) {
+        let mut previous = self.last_tick.replace(now).unwrap_or(now);
+        if let Some(swipe) = &self.swipe {
+            let release_at = swipe.at + TOUCH_END;
+            if now < release_at { return; }
+            // 等待手势结束的时间不能当成落位动画已经播放的时间。
+            previous = release_at;
             self.release();
         }
-        if self.swipe.is_some() {
-            return;
-        }
         let target = self.page as f32;
-        if (self.pos - target).abs() <= 0.0005 {
-            self.pos = target;
-            self.page_velocity = 0.;
-            self.last_tick = Some(now);
-            return;
+        if self.motion && self.page_end.is_some_and(|end| now < end) {
+            let dt = now.saturating_duration_since(previous).as_secs_f64();
+            self.pos = crate::gfx::glide(self.pos as f64, target as f64, &mut self.page_velocity,
+                (dt,30.,(-dt*30.).exp())) as f32;
+            if (self.pos - target).abs() > 0.0005 { return; }
         }
-        let dt = self.last_tick.map_or(0.016, |t| (now - t).as_secs_f32()).min(0.05);
-        self.last_tick = Some(now);
-        let dt = dt as f64;
-        self.pos = crate::gfx::glide(self.pos as f64, target as f64, &mut self.page_velocity,
-            (dt,30.,(-dt*30.).exp())) as f32;
+        self.pos = target;
+        self.page_velocity = 0.;
+        self.page_end = None;
     }
 
     /// The grid on screen: left edge, top, cell size, icon size.
@@ -609,12 +660,23 @@ impl Content for Launchpad {
     fn animating(&self) -> bool {
         self.swipe.is_some()
             || (self.pos - self.page as f32).abs() > 0.0005
-            || (self.focus_t - if self.focus { 1.0 } else { 0.0 }).abs() > 0.001
+            || (self.focus_t - if self.focus { 1.0 } else { 0.0 }).abs() > SEARCH_FOCUS.tolerance
             || self.changed.is_some()
     }
 
+    fn animation_deadline(&self) -> Option<Instant> {
+        let focus = SEARCH_FOCUS.deadline(self.last_tick, self.focus_t, self.focus as u8 as f32);
+        let pages = self.swipe.as_ref().map(|s| s.at + TOUCH_END).or(self.page_end);
+        [focus, pages, self.changed.map(|start| start + RESULTS_IN)].into_iter().flatten().min()
+    }
+
     fn period_ms(&self) -> u32 {
-        BLINK_MS as u32 / 2 // often enough that the caret's blink lands on time
+        // 输入后重新对齐下一个闪烁边界。失焦状态没有需要计时的画面。
+        if self.focus { (BLINK_MS - self.blink.elapsed().as_millis() % BLINK_MS) as u32 } else { 0 }
+    }
+
+    fn redraw_on_move(&self) -> bool {
+        false
     }
 
     fn escape(&mut self) -> Cmd {
@@ -623,6 +685,7 @@ impl Content for Launchpad {
             Cmd::None
         } else if self.focus {
             self.focus = false;
+            self.last_tick = Some(Instant::now());
             Cmd::None
         } else {
             Cmd::Close
@@ -633,18 +696,12 @@ impl Content for Launchpad {
         self.motion
     }
 
-    fn tick(&mut self) {
-        let now = std::time::Instant::now();
-        let dt = self.last_tick.map_or(0.016, |t| (now - t).as_secs_f32()).min(0.05);
+    fn animation_frame(&mut self) {
+        let now = Instant::now();
+        let elapsed = now.saturating_duration_since(self.last_tick.unwrap_or(now));
         let goal = if self.focus { 1.0 } else { 0.0 };
-        if !self.motion {
-            self.focus_t = goal;
-        } else if (self.focus_t - goal).abs() > 0.001 {
-            self.focus_t = goal + (self.focus_t - goal) * (-dt * 16.0).exp();
-        } else {
-            self.focus_t = goal;
-        }
-        if self.changed.is_some_and(|c| c.elapsed().as_secs_f32() * 1000.0 > RESULTS_IN_MS) {
+        self.focus_t = SEARCH_FOCUS.at(self.focus_t, goal, elapsed, self.motion);
+        if self.changed.is_some_and(|c| now >= c + RESULTS_IN) {
             self.changed = None;
         }
         self.tick_pages(now);
@@ -767,6 +824,7 @@ impl Content for Launchpad {
             return Cmd::None;
         }
         if id == ID_SEARCH {
+            if !self.focus { self.last_tick = Some(Instant::now()); }
             self.focus = true;
             self.blink = std::time::Instant::now();
             return Cmd::None;
@@ -871,6 +929,20 @@ mod tests {
     }
 
     #[test]
+    fn idle_launchpad_needs_no_timer_or_pointer_repaint() {
+        let mut pad = pad(&["One", "Two"]);
+        assert!(!pad.animating() && !pad.redraw_on_move());
+        assert_eq!(pad.period_ms(), 0);
+        pad.click(ID_SEARCH, 0.);
+        pad.animation_frame();
+        assert!((1..=BLINK_MS as u32).contains(&pad.period_ms()));
+        pad.escape();
+        pad.animation_frame();
+        assert!(!pad.animating());
+        assert_eq!(pad.period_ms(), 0);
+    }
+
+    #[test]
     fn search_ranks_prefix_first() {
         let mut l = pad(&["Microsoft Edge", "Edge Canary", "Paint", "Notepad"]);
         l.set_query("edge".into());
@@ -958,9 +1030,39 @@ mod tests {
             s.at -= std::time::Duration::from_millis(200);
         }
         for _ in 0..200 {
-            l.tick();
+            l.animation_frame();
             l.last_tick = l.last_tick.map(|t| t - std::time::Duration::from_millis(16));
         }
+    }
+
+    #[test]
+    fn low_frame_rates_preserve_page_and_swipe_deadlines() {
+        for hz in [5, 10, 15, 30, 120, 240] {
+            let mut pad = swipe_pad();
+            pad.go(1);
+            let start = pad.last_tick.unwrap();
+            let end = pad.animation_deadline().unwrap();
+            for i in 1..=hz / 5 {
+                pad.tick_pages(start + Duration::from_secs_f64(i as f64 / hz as f64));
+            }
+            let expected = 1. - 7. * (-6.0f32).exp();
+            assert!((pad.pos - expected).abs() < 0.0001, "rate {hz}, position {}", pad.pos);
+            pad.tick_pages(end);
+            assert_eq!(pad.pos, 1.);
+            assert!(pad.animation_deadline().is_none() && !pad.animating());
+        }
+        let mut pad = swipe_pad();
+        pad.swipe_by(350.);
+        let release = pad.swipe.as_ref().unwrap().at + TOUCH_END;
+        assert_eq!(pad.animation_deadline(), Some(release));
+        pad.tick_pages(release);
+        assert_eq!(pad.pos, 0.5);
+        assert!(pad.swipe.is_none());
+        let end = pad.animation_deadline().unwrap();
+        assert!(end > release);
+        pad.tick_pages(end);
+        assert_eq!(pad.pos, 1.);
+        assert!(pad.animation_deadline().is_none());
     }
 
     #[test]

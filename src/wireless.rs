@@ -14,7 +14,7 @@
 //!     DEVPKEY_Bluetooth_Battery property on their BTHENUM / BTHLE nodes, as in iKineticate/BlueGauge
 //!     (src/bluetooth/pnp_battery.rs, MIT). Only connected devices are listed.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, Once};
 use std::time::{Duration, Instant};
 
@@ -87,16 +87,60 @@ impl Device {
 
 static DEVICES: Mutex<Vec<Device>> = Mutex::new(Vec::new());
 static GEN: AtomicU64 = AtomicU64::new(0);
-static WANTED: AtomicBool = AtomicBool::new(false);
+// A closed Dock tile must not silence a visible device list (or vice versa).
+const DOCK: u8 = 1;
+const ISLAND: u8 = 2;
+static WANTED: AtomicU8 = AtomicU8::new(0);
+static DEVICE_CHANGE: AtomicBool = AtomicBool::new(false);
 static START: Once = Once::new();
 
 /// Read in the background while the dock shows the tile; the thread starts on the first call.
 pub fn want(on: bool) {
-    WANTED.store(on, Ordering::Relaxed);
+    subscribe(DOCK, on);
+}
+
+pub(crate) fn want_island(on: bool) {
+    subscribe(ISLAND, on);
+}
+
+/// Coalesce a whole plug/unplug burst into a single read on the background worker.
+pub(crate) fn refresh_island() {
+    DEVICE_CHANGE.store(true, Ordering::Release);
+}
+
+fn set_reader(mask: &AtomicU8, reader: u8, on: bool) {
+    if on {
+        mask.fetch_or(reader, Ordering::Relaxed);
+    } else {
+        mask.fetch_and(!reader, Ordering::Relaxed);
+    }
+}
+
+fn subscribe(reader: u8, on: bool) {
+    set_reader(&WANTED, reader, on);
     if on {
         START.call_once(|| {
             let _ = std::thread::Builder::new().name("wireless".into()).spawn(worker);
         });
+    }
+}
+
+#[cfg(test)]
+mod subscriptions {
+    use super::*;
+
+    #[test]
+    fn dock_and_island_release_only_their_own_subscription() {
+        for (a, b) in [(DOCK, ISLAND), (ISLAND, DOCK)] {
+            let mask = AtomicU8::new(0);
+            set_reader(&mask, a, true);
+            set_reader(&mask, b, true);
+            set_reader(&mask, a, false);
+            set_reader(&mask, a, false);
+            assert_eq!(mask.load(Ordering::Relaxed), b);
+            set_reader(&mask, b, false);
+            assert_eq!(mask.load(Ordering::Relaxed), 0);
+        }
     }
 }
 
@@ -121,14 +165,15 @@ fn worker() {
     let mut slow: Vec<Device> = Vec::new(); // receivers and Bluetooth, read once a minute
     let mut pads: Vec<Device> = Vec::new(); // XInput, cheap: checked every tick so a pad shows when it connects
     loop {
-        if !WANTED.load(Ordering::Relaxed) {
+        if WANTED.load(Ordering::Relaxed) == 0 {
             std::thread::sleep(Duration::from_secs(2));
             continue;
         }
         let period = if on_battery() { 120 } else { 60 };
         // a mouse that slept at the last read is asked again sooner, so the tile wakes with it
         let asleep = DEVICES.lock().map(|d| d.iter().any(|x| x.asleep)).unwrap_or(false);
-        let due = last_read.map_or(true, |t| t.elapsed() >= Duration::from_secs(if asleep { 20 } else { period }));
+        let due = DEVICE_CHANGE.swap(false, Ordering::AcqRel)
+            || last_read.map_or(true, |t| t.elapsed() >= Duration::from_secs(if asleep { 20 } else { period }));
         let now_pads = xinput();
         if due || now_pads != pads {
             pads = now_pads;

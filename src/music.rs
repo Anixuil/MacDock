@@ -27,14 +27,14 @@ pub(crate) fn wait<T:windows::core::RuntimeType+'static>(op:windows::Foundation:
     op.GetResults().ok()
 }
 
-fn manager()->Option<Manager>{
+pub(crate) fn manager()->Option<Manager>{
     if let Some(m)=MANAGER.lock().ok()?.clone(){return Some(m)}
     let m=wait(Manager::RequestAsync().ok()?,1200)?;
     *MANAGER.lock().ok()?=Some(m.clone());
     Some(m)
 }
 
-fn browser(id:&str)->bool {
+pub(crate) fn browser(id:&str)->bool {
     let lower=id.to_ascii_lowercase();
     let s=lower.rsplit(['\\','/']).next().unwrap_or("");
     s.is_empty() || ["chrome","chromium","msedge","microsoftedge","firefox","mozilla","brave","opera","vivaldi",
@@ -54,7 +54,7 @@ pub(crate) fn known(id:&str)->bool {
         .iter().any(|k|s.starts_with(k))
 }
 
-fn label(id:&str)->String {
+pub(crate) fn label(id:&str)->String {
     let leaf=id.rsplit(['\\','/']).next().unwrap_or("");
     let n=leaf.to_ascii_lowercase();
     if crate::widget_data::netease(id){return crate::i18n::t("NetEase Cloud Music").into()}

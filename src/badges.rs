@@ -124,6 +124,8 @@ fn text_nodes(xml:&str)->Vec<String> {
     out
 }
 
+const STACK_DURATION: std::time::Duration = std::time::Duration::from_millis(210);
+
 #[derive(Default)]
 struct StackMotion {
     open:Option<usize>,
@@ -211,14 +213,19 @@ impl crate::flyout::Content for Center {
     fn opened(&mut self,h:isize){self.hwnd=h;self.refresh();}
     fn period_ms(&self)->u32{15000}
     fn animating(&self)->bool{self.stacks.transition.is_some()}
-    fn tick(&mut self){
+    fn animation_deadline(&self) -> Option<std::time::Instant> {
+        self.stacks.transition.map(|(start, _, _)| start + STACK_DURATION)
+    }
+    fn animation_frame(&mut self) {
         if let Some((start,_,_))=self.stacks.transition {
-            if start.elapsed().as_millis()>=210 {
+            if start.elapsed() >= STACK_DURATION || !crate::flyout::motion() {
                 self.stacks.transition=None;
                 self.first=self.first.min(self.visible_rows().len().saturating_sub(5));
             }
-            return;
         }
+    }
+    fn tick(&mut self){
+        if self.stacks.transition.is_some() { return; }
         if self.swipe.is_none() && self.stacks.open.is_none() && self.refreshed.elapsed().as_secs()>=14 && !self.hidden && self.first==0 && self.expanded.is_none(){self.refresh();}}
     fn data(&mut self){
         match self.rx.as_ref().map(|rx|rx.try_recv()) {
@@ -292,7 +299,7 @@ impl crate::flyout::Content for Center {
             if child {
                 if let Some((start,g,on))=self.stacks.transition {
                     if g==n.group {
-                        let t=crate::gfx::reveal(start.elapsed().as_secs_f32()/0.21);
+                        let t=crate::gfx::reveal(start.elapsed().as_secs_f32()/STACK_DURATION.as_secs_f32());
                         let amount=if on {t}else{1.-t};
                         let step=92.*amount;
                         if step<85. {
@@ -377,6 +384,18 @@ impl crate::flyout::Content for Center {
         y+32.
     }
 }
+#[test]
+fn notification_end_does_not_wait_for_the_next_data_poll() {
+    use crate::flyout::Content;
+    let mut center = Center::new();
+    let start = std::time::Instant::now() - STACK_DURATION;
+    center.stacks.transition = Some((start, 1, true));
+    assert_eq!(center.animation_deadline(), Some(start + STACK_DURATION));
+    center.animation_frame();
+    assert!(!center.animating() && center.animation_deadline().is_none());
+    assert!(center.rx.is_none());
+}
+
 #[test]
 fn notification_stacks_preserve_identity_and_order(){
     use crate::flyout::Content;

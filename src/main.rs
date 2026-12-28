@@ -21,6 +21,7 @@ mod apps;
 mod spotlight;
 mod claude_oauth;
 mod fly_ai;
+mod fly_island;
 mod fly_battery;
 mod fly_cal;
 mod fly_cc;
@@ -30,8 +31,11 @@ mod fly_tray;
 mod launchpad;
 mod fly_wifi;
 mod flyout;
+mod frame_pacing;
+mod frame_stats;
 mod genie;
 mod i18n;
+mod island;
 mod icon_adjustments;
 mod genie_gpu;
 mod gfx;
@@ -81,6 +85,7 @@ use config::Config;
 use dock::{Act, Dock, DockEv};
 
 pub enum Ev {
+    Island(island::Event),
     WinApps,
     Quick(HWND,u32,usize),
     Dock(HWND, DockEv),
@@ -89,8 +94,8 @@ pub enum Ev {
     /// the flyout window it came from (a closing one still sends a deactivate)
     Fly(isize, flyout::FlyEv),
     Stage(HWND,u32,usize,Option<POINT>),
-    Foreground(isize),
-    MinimizeStart(isize),
+    Foreground(isize, usize), // window, optional observation timestamp in microseconds
+    MinimizeStart(genie::NativeMinimize),
     MoveSizeEnd(isize),
     Settings(fly_settings::Change),
     OverviewPick(HWND,u32),
@@ -105,15 +110,56 @@ thread_local! {
     static EVENTS: RefCell<Vec<Ev>> = const { RefCell::new(Vec::new()) };
 }
 
+// Swap out a whole batch before dispatch. Win32 callbacks may enqueue more
+// events while a handler runs; those belong to the next batch.
+fn take_event_batch(batch: &mut Vec<Ev>) -> bool {
+    debug_assert!(batch.is_empty());
+    EVENTS.with(|q| {
+        let mut pending = q.borrow_mut();
+        if pending.is_empty() {
+            return false;
+        }
+        std::mem::swap(batch, &mut *pending);
+        true
+    })
+}
+
+#[cfg(test)]
+mod event_tests {
+    use super::*;
+
+    #[test]
+    fn nested_events_wait_for_the_next_batch_and_reuse_storage() {
+        let mut batch = Vec::new();
+        push(Ev::MoveSizeEnd(1));
+        push(Ev::MoveSizeEnd(2));
+        assert!(take_event_batch(&mut batch));
+        let storage = batch.as_ptr();
+        for (i, event) in batch.drain(..).enumerate() {
+            assert!(matches!(event, Ev::MoveSizeEnd(n) if n == i as isize + 1));
+            push(Ev::MoveSizeEnd(i as isize + 3));
+        }
+        assert!(take_event_batch(&mut batch));
+        assert!(matches!(batch.as_slice(), [Ev::MoveSizeEnd(3), Ev::MoveSizeEnd(4)]));
+        batch.clear();
+        push(Ev::Notices);
+        assert!(take_event_batch(&mut batch));
+        assert_eq!(batch.as_ptr(), storage);
+        batch.clear();
+        assert!(!take_event_batch(&mut batch));
+    }
+}
+
 /// Which kind of event, for hang.log: 1 Dock .. 9 Spotlight.
 fn ev_kind(e: &Ev) -> u32 {
     match e {
+        Ev::Island(_)=>16,
         Ev::Dock(..) => 1,
         Ev::Genie(_) => 2,
         Ev::Bar(_) => 3,
         Ev::Fly(..) => 4,
         Ev::StageTap(..)|Ev::Stage(..)=>13,
-        Ev::Foreground(_) => 5,
+        Ev::Foreground(..) => 5,
         Ev::MinimizeStart(_) => 6,
         Ev::MoveSizeEnd(_) => 7,
         Ev::Settings(_) => 8,
@@ -126,6 +172,7 @@ fn ev_kind(e: &Ev) -> u32 {
 }
 
 pub fn push(e: Ev) {
+    if let Some(lane)=island::input_lane(&e){island::metrics::input(lane);}
     EVENTS.with(|q| q.borrow_mut().push(e));
 }
 
@@ -181,7 +228,7 @@ unsafe extern "system" fn on_win_event(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: 
         return;
     }
     match ev {
-        EVENT_SYSTEM_FOREGROUND => push(Ev::Foreground(h.0 as isize)),
+        EVENT_SYSTEM_FOREGROUND => push(Ev::Foreground(h.0 as isize, frame_stats::now_us())),
         EVENT_SYSTEM_MINIMIZESTART => {
             // The stage may have released its marker before the queued event is drained.
             if stage::parked(h) {return;}
@@ -190,7 +237,7 @@ unsafe extern "system" fn on_win_event(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: 
                 else if desktop_event(tick,event_time,is_desktop(GetForegroundWindow()))
                     || (at.elapsed().as_millis()<1100 && desktop_slide::participant(h)) { return; }
             }
-            push(Ev::MinimizeStart(h.0 as isize));
+            push(Ev::MinimizeStart(genie::NativeMinimize::observed(h, event_time)));
         }
         EVENT_SYSTEM_MOVESIZEEND => push(Ev::MoveSizeEnd(h.0 as isize)),
         _ => {}
@@ -198,6 +245,7 @@ unsafe extern "system" fn on_win_event(_: HWINEVENTHOOK, ev: u32, h: HWND, obj: 
 }
 
 struct App {
+    island: island::Host,
     dock: Dock,
     secondary: Vec<Dock>,
     genie: Option<genie::Genie>,
@@ -213,17 +261,27 @@ struct App {
     /// the menu bar is out of the way for a full-screen app (it stays up over one with MenuBarFullscreen)
     bar_away: bool,
     explorer_pid: Option<u32>,
-    /// menu bar, widgets, Alt+Tab, Claude login as this process started them (changing them needs a restart)
-    started: [bool; 4],
+    /// Menu bar, widgets, Alt+Tab, Claude login and standalone mode at startup.
+    started: [bool; 5],
     desktop_pending: bool,
 }
 
 impl App {
+    // The pending setting may differ from the host until the user restarts.
+    fn island_only(&self) -> bool {
+        self.started[4]
+    }
+
     fn awake(&self) -> bool {
-        self.dock.awake || desktop_slide::active() || overview::awake() || overview::opening()
+        if self.island.exit.waiting {return false}
+        (!self.island_only() && self.dock.awake) || desktop_slide::active() || overview::awake() || overview::opening()
+            || stage::animating() || flyout::exiting() || dock::quick::animating() || widgets::animating()
             || self.secondary.iter().any(|d| d.awake)
             || self.genie.as_ref().is_some_and(|g| g.busy())
+            || self.bar.as_ref().is_some_and(|b| b.animating())
             || self.fly.as_ref().is_some_and(|f| f.animating())
+            || self.island.extra.as_ref().is_some_and(|f|f.animating())
+            || self.island.presentation.awake()
             || self.win.as_ref().is_some_and(|f| f.animating())
     }
 
@@ -262,9 +320,19 @@ impl App {
         widgets::set_raised(up);
     }
 
+    /// 在改变前台窗口之前撤掉上一轮的置顶快照。延迟到达的无效选择不应打断正在进行的动画。
+    fn activate_visible(&mut self, target: HWND, pid: u32) {
+        if !shell::visible_target(target, pid) { return; }
+        if let Some(g) = self.genie.as_mut() {
+            g.select_visible(target);
+        }
+        shell::activate_visible(target, pid);
+    }
+
     /// Returns false to quit.
     fn act(&mut self, a: Act, source: HWND) -> bool {
         match a {
+            Act::Activate { target, pid } => self.activate_visible(target, pid),
             Act::DockClick { front, wins, active } => {
                 if !active && stage::activate_parked(front){return true;}
                 if self.genie.as_mut().is_some_and(|g| g.reverse_click(&wins)) {
@@ -285,12 +353,12 @@ impl App {
                         return self.act(Act::Restore { front: first, minimized: hidden }, source);
                     }
                     if let Some(&visible) = wins.iter().find(|&&h| !unsafe { IsIconic(h) }.as_bool()) {
-                        shell::activate(visible);
+                        self.activate_visible(visible, shell::window_pid(visible));
                         return true;
                     }
                     let minimized: Vec<_> = wins.into_iter().filter(|&h| unsafe { IsIconic(h).as_bool() }).collect();
                     if minimized.is_empty() {
-                        shell::activate(front);
+                        self.activate_visible(front, shell::window_pid(front));
                         return true;
                     }
                     Act::Restore { front, minimized }
@@ -321,7 +389,7 @@ impl App {
             Act::Restore { front, minimized } => {
                 let (icon, pour) = self.icon_for(front, Some(source));
                 match self.genie.as_mut() {
-                    Some(g) => g.restore(front, minimized, icon, pour),
+                    Some(g) => g.restore_selected(front, minimized, icon, pour),
                     None => genie::restore_async(front, minimized),
                 }
             }
@@ -340,8 +408,8 @@ impl App {
             d.set_fullscreen(full_rect == Some(d.display.rect));
         }
         let on = full_rect == Some(self.dock.display.rect);
-        self.dock.set_fullscreen(on);
-        if on != self.fullscreen {
+        if !self.island_only() { self.dock.set_fullscreen(on); }
+        if !self.island_only() && on != self.fullscreen {
             self.fullscreen = on;
             if let Some(g) = self.genie.as_mut() {
                 g.pause(on); // game mode: nothing of ours in the input path
@@ -356,17 +424,33 @@ impl App {
         // plays under it. Only a game in exclusive full screen still sends it away: nothing can be drawn over
         // that, and a window shown there can throw the game out of the mode. Looked at every time, not only when
         // full screen starts: a game can switch to exclusive after its window is already up.
-        let bar_away = on && (!self.dock.cfg.menu_bar_fullscreen || shell::exclusive_fullscreen());
+        // 侧边 Dock 可在副屏，菜单栏和岛仍属于主屏。分别判断全屏窗口的覆盖范围。
+        // fs_window 也包含未铺满屏幕的无边框窗口。免打扰只能依据实际显示器边界判断。
+        let full_display=full_rect.and_then(|r|{
+            let screen=display::at_point(POINT{x:r.left,y:r.top});
+            (screen.rect==r).then_some(screen)
+        });
+        let over_bar=full_display.is_some_and(|d|d.primary);
+        if self.island.fullscreen!=full_display.is_some(){
+            self.island.fullscreen=full_display.is_some();
+            island::send(island::Event::Wake);
+        }
+        let bar_away = over_bar && (self.island_only() || !self.dock.cfg.menu_bar_fullscreen || shell::exclusive_fullscreen());
         if bar_away != self.bar_away {
             self.bar_away = bar_away;
+            if bar_away {self.cancel_island_transitions();}
+            if bar_away && self.island.view.is_some() && self.island.editing.is_none() {
+                self.close_flyout();
+            }
+            island::send(island::Event::Wake);
             ai_usage::set_paused(bar_away); // its numbers are only shown in the bar
             if let Some(b) = self.bar.as_mut() {
                 b.set_hidden(bar_away);
             }
         }
         if let Some(b) = self.bar.as_mut() {
-            b.set_over_app(on && !bar_away);
-            if on && !bar_away {
+            b.set_over_app(over_bar && !bar_away);
+            if over_bar && !bar_away {
                 // a full-screen window can be topmost itself (a player kept on top): the bar goes above it
                 unsafe {
                     let _ = SetWindowPos(b.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -380,6 +464,8 @@ impl App {
     }
 
     fn close_flyout(&mut self) {
+        self.cancel_island_transitions();
+        self.island_closed();
         if let Some(mut f) = self.fly.take() {
             f.close();
         }
@@ -400,11 +486,14 @@ impl App {
             return;
         }
         let origin=self.fly.as_ref().and_then(|f|f.active_origin());
+        self.cancel_island_transitions();
+        self.island_closed();
         if let Some(mut f)=self.fly.take() { f.close(); }
         if kind==menubar::Extra::Settings {
             if let Some(b)=self.bar.as_mut() {b.set_open_extra(None);}
         }
         let content: Box<dyn flyout::Content> = match kind {
+            menubar::Extra::Island|menubar::Extra::IslandWindow=>return,
             menubar::Extra::Battery => Box::new(fly_battery::BatteryFly::new()),
             menubar::Extra::Wifi => Box::new(fly_wifi::WifiFly::new()),
             menubar::Extra::ControlCenter => Box::new(fly_cc::ControlCenter::new()),
@@ -515,12 +604,17 @@ impl App {
                 self.open_settings();
                 return true;
             }
+            Change::Quit => {
+                let owner = self.win.as_ref().map_or(self.dock.hwnd, |w| w.hwnd);
+                return !dock::confirm_exit(owner);
+            }
             Change::EditWidgets(sel) => {
                 self.open_widget_editor(sel);
                 return true;
             }
             Change::Restart => {
-                return !restart();
+                self.island.exit.restart=true;
+                return false;
             }
             Change::ImportPins => {
                 let items=pins::taskbar();
@@ -549,7 +643,9 @@ impl App {
                 self.update_fullscreen();
             }
             Change::ResetAll => {
-                dock::quick::disable(&mut self.dock);
+                self.reset_island();
+                if self.island_only() { self.dock.cfg.quick.trigger = 0; self.dock.cfg.save(); }
+                else { dock::quick::disable(&mut self.dock); }
                 // one change at a time, so each gets the same follow-up as when it is set by hand
                 for (k, v) in fly_settings::defaults_differing(self.dock.config()) {
                     self.on_settings(Change::Set(k, v, true));
@@ -570,9 +666,17 @@ impl App {
                     gfx::set_material(self.dock.cfg.glass);
                     menubar::WINDOWS_LOGO.store(self.dock.cfg.windows_logo,std::sync::atomic::Ordering::Relaxed);
                     if let Some(b)=self.bar.as_mut(){b.redraw();}
+                    if old.glass!=self.dock.cfg.glass {island::send(island::Event::Wake);}
                 }
                 if done && matches!(k,Key::GlassStyle|Key::Transmission|Key::Blur|Key::Refraction|Key::Highlight|Key::Glow) && self.dock.cfg.desktop_widgets {widgets::reload();}
                 if !changed && !done {
+                    return true;
+                }
+                // Keep ordinary desktop preferences editable, but don't start
+                // their services or claim shortcuts until the next normal run.
+                if k == Key::IslandOnly || (self.island_only() && !matches!(k,
+                    Key::Language | Key::InterfaceFont | Key::ReduceMotion | Key::AnimationFps | Key::AdaptiveEffects)) {
+                    self.sync_config(self.dock.hwnd, false);
                     return true;
                 }
                 let c = self.dock.config().clone();
@@ -654,6 +758,17 @@ impl App {
                 }
             }
         }
+        let cfg = self.dock.config();
+        if cfg.animation_fps != old.animation_fps || cfg.adaptive_effects != old.adaptive_effects {
+            frame_pacing::configure(cfg.animation_fps, cfg.adaptive_effects);
+            if let Some(bar) = self.bar.as_mut() { bar.schedule_island(); }
+            widgets::refresh_animation_rate();
+        }
+        if self.island_only() {
+            if done { self.apply_genie_timing(); }
+            self.sync_config(self.dock.hwnd, false);
+            return true;
+        }
         self.dock.settings_changed(&old, done);
         if old.secondary_docks != self.dock.cfg.secondary_docks || old.dock_position != self.dock.cfg.dock_position {
             self.reconcile_displays();
@@ -669,6 +784,7 @@ impl App {
     }
 
     fn refresh_displays(&mut self, settled: bool) {
+        frame_pacing::refresh_displays();
         // a side dock is one strip, on the monitor at that edge of the desktop. A bottom dock stays on
         // the primary, and SecondaryDocks adds the others.
         let edge = config::DockEdge::parse(&self.dock.cfg.dock_position);
@@ -726,12 +842,17 @@ impl App {
     }
 
     fn handle(&mut self, e: Ev) -> bool {
+        if let Some(lane)=island::input_lane(&e){island::metrics::handled(lane);}
         match e {
             Ev::Dock(source, de) => {
+                if self.island_only() {
+                    if matches!(de, DockEv::Settings) { self.open_settings(); }
+                    return true;
+                }
                 // The periodic desktop render can stall the entire animation.
                 // Leave explicit wallpaper changes alone.
                 if matches!(de, DockEv::WallpaperCheck) {
-                    if source == self.dock.hwnd && !desktop_slide::active() && self.fly.is_none() && !self.genie.as_ref().is_some_and(|g| g.busy()) {
+                    if source == self.dock.hwnd && !desktop_slide::active() && self.fly.is_none() && !self.genie.as_ref().is_some_and(|g| g.busy() || g.cover_armed()) {
                         let sig = gfx::wallpaper_sig();
                         gfx::wallpaper_probe(|| {
                             self.dock.check_wallpaper(sig);
@@ -800,7 +921,16 @@ impl App {
             }
             Ev::Stage(h,msg,wp,_) if stage::geometry(h,msg,wp)=>self.update_fullscreen(),
             Ev::Stage(h,msg,wp,point)=>stage::event(h,msg,wp,point),
-            Ev::Foreground(h) => {
+            Ev::Foreground(h, observed) => {
+                frame_stats::foreground(h, observed);
+                if self.island_only() {
+                    self.update_fullscreen();
+                    return true;
+                }
+                // 在执行窗口枚举、Dock 刷新等工作之前，先处理已经改变的前台归属。
+                if let Some(g) = self.genie.as_mut() {
+                    g.foreground_changed(HWND(h as _));
+                }
                 dock::quick::foreground(HWND(h as _));
                 stage::foreground(HWND(h as *mut _));
                 desktop_slide::foreground_changed(HWND(h as *mut _));
@@ -829,17 +959,19 @@ impl App {
                     g.on_foreground_or_moved(HWND(h as *mut _));
                 }
             }
-            Ev::MinimizeStart(h) => {
-                if stage::parked(HWND(h as *mut _)){return true;}
-                if self.genie.is_some() {
-                    let (icon, pour) = self.icon_for(HWND(h as *mut _), None);
-                    self.genie.as_mut().unwrap().on_minimize_start(HWND(h as *mut _), icon, pour);
+            Ev::MinimizeStart(request) => {
+                let hwnd = request.hwnd;
+                if !stage::parked(hwnd) && self.genie.as_mut().is_some_and(|g| g.prepare_native(request)) {
+                    let (icon, pour) = self.icon_for(hwnd, None);
+                    if let Some(g) = self.genie.as_mut() {
+                        g.begin_native(request, icon, pour);
+                    }
                 }
             }
             Ev::Bar(be) => {
                 let Some(b) = self.bar.as_mut() else { return true };
                 b.auto_hide_dock = self.dock.auto_hide();
-                b.dock_hidden=self.dock.cfg.dock_hidden;
+                b.dock_hidden=b.standalone() || self.dock.cfg.dock_hidden;
                 b.effect = fly_settings::EFFECTS.iter().position(|&s| s == self.dock.config().precipitation).unwrap_or(0);
                 match b.handle(be) {
                     Some(menubar::BarAct::Quit) => return false,
@@ -869,6 +1001,8 @@ impl App {
                     None => {}
                 }
             }
+            Ev::Island(event)=>self.handle_island(event),
+            Ev::Fly(h, fe) if self.island.owns(h)=>self.island_input(h,fe),
             Ev::Fly(h, fe) if self.win.as_ref().is_some_and(|w| w.hwnd.0 as isize == h) => {
                 // the Settings window: only its red light (or Esc) ends it
                 if let Some(cmd) = self.win.as_mut().and_then(|w| w.handle(fe)) {
@@ -991,6 +1125,35 @@ mod monitor_tests {
     use super::*;
 
     #[test]
+    fn standalone_host_stays_independent_until_restart() {
+        use fly_settings::{Change, Key};
+        let mut prefs = Config::default();
+        prefs.island_only = true;
+        prefs.menu_bar = false;
+        prefs.genie = false;
+        let mut runtime = prefs.clone();
+        runtime.apply_island_only();
+        let hwnd = dock::create_window();
+        let mut app = App {
+            island: Default::default(), dock: Dock::new(hwnd, prefs, display::Display::primary()),
+            secondary: vec![], genie: None, bar: create_bar(&runtime), fly: None, win: None,
+            win_widgets: false, fullscreen: false, fs_window: None, bar_away: false,
+            explorer_pid: None, desktop_pending: false, started: [false, false, false, false, true],
+        };
+        // In-flight edits exercise live dispatch without writing any settings.
+        assert!(app.on_settings(Change::Set(Key::IslandOnly, 0., false)));
+        assert!(app.on_settings(Change::Set(Key::Genie, 1., false)));
+        assert!(!app.dock.cfg.island_only && app.dock.cfg.genie);
+        assert!(app.island_only() && app.bar.as_ref().unwrap().standalone());
+        assert!(app.genie.is_none() && app.secondary.is_empty());
+        assert!(app.handle(Ev::Dock(hwnd, DockEv::Refresh)));
+        assert!(!app.dock.awake && !unsafe { IsWindowVisible(hwnd).as_bool() });
+        assert!(create_bar(&app.dock.cfg).is_none());
+        app.bar.as_mut().unwrap().shutdown();
+        unsafe { let _ = DestroyWindow(hwnd); }
+    }
+
+    #[test]
     #[ignore="isolated native application list and modal menu"]
     fn apps_context_live(){
         use windows::Win32::Foundation::{WPARAM,LPARAM};
@@ -1001,9 +1164,9 @@ mod monitor_tests {
             cfg.auto_hide=true;cfg.hide_taskbar=false;cfg.live_glass=false;
             cfg.pinned=vec![config::APPS_ITEM.into()];
             cfg.launchpad_style="window".into();
-            let mut app=App{dock:Dock::new(hwnd,cfg,display::Display::primary()),secondary:vec![],
+            let mut app=App{island:Default::default(),dock:Dock::new(hwnd,cfg,display::Display::primary()),secondary:vec![],
                 genie:None,bar:None,fly:None,win:None,win_widgets:false,fullscreen:false,fs_window:None,
-                bar_away:false,explorer_pid:None,desktop_pending:false,started:[false;4]};
+                bar_away:false,explorer_pid:None,desktop_pending:false,started:[false;5]};
             let mut cursor=POINT::default();
             GetCursorPos(&mut cursor).unwrap();
             struct Reset(POINT);
@@ -1078,8 +1241,8 @@ mod monitor_tests {
         cfg.auto_hide = true; // do not reserve work area or alter the running shell in this test
         cfg.hide_taskbar = false;
         cfg.badges = false;
-        let mut app = App { dock: Dock::new(hwnd, cfg, display::Display::primary()), secondary: Vec::new(),
-            genie: None, bar: None, fly: None, win: None, win_widgets: false, fullscreen: false, fs_window: None, bar_away: false, explorer_pid: None, desktop_pending:false, started: [false; 4] };
+        let mut app = App { island:Default::default(),dock: Dock::new(hwnd, cfg, display::Display::primary()), secondary: Vec::new(),
+            genie: None, bar: None, fly: None, win: None, win_widgets: false, fullscreen: false, fs_window: None, bar_away: false, explorer_pid: None, desktop_pending:false, started: [false; 5] };
         app.reconcile_displays();
         assert_eq!(app.secondary.len(), displays.len());
         let first = app.secondary[0].hwnd;
@@ -1237,7 +1400,22 @@ fn set_spotlight_hotkey(on: bool)->bool {
     }
 }
 
+fn create_bar(cfg: &Config) -> Option<menubar::MenuBar> {
+    if !cfg.island_only && !cfg.menu_bar { return None; }
+    let hwnd = menubar::create_window();
+    let mut bar = if cfg.island_only {
+        menubar::MenuBar::new_standalone(hwnd)
+    } else {
+        let mut bar = menubar::MenuBar::new(hwnd, cfg.tray_icons, cfg.ai_usage, cfg.battery_percent);
+        bar.set_solid_option(cfg.menu_bar_solid);
+        bar
+    };
+    bar.set_reduce_motion(cfg.reduce_motion);
+    Some(bar)
+}
+
 fn main() {
+    if island::agents::run_hook_if_requested() { return; }
     if std::env::args_os().nth(1).is_some_and(|v|v=="--gpu-meter-pipe") {
         power::serve_gpu();
         return;
@@ -1279,7 +1457,8 @@ fn main() {
     }
     if _single.is_none() {
         // Keep settings reachable even when both the Dock and menu bar are off.
-        if std::env::args_os().any(|s|s=="--settings"){
+        if std::env::args_os().any(|s|s=="--settings") ||
+            (std::env::args_os().len() == 1 && config::read_disk().is_some_and(|v| v["IslandOnly"] == true)) {
             unsafe{if let Ok(h)=FindWindowW(w!("MacDockRs"),w!("Dock")){
                 let _=PostMessageW(h,WM_APP+814,windows::Win32::Foundation::WPARAM(0),windows::Win32::Foundation::LPARAM(0));
             }}
@@ -1288,7 +1467,15 @@ fn main() {
     }
     stage::recover();
     menubar::heal_login();
-    let cfg = Config::load();
+    // Settings always edit the unmasked configuration. Only use the runtime
+    // copy to decide which desktop services and windows to start.
+    let preferences = Config::load();
+    let standalone = preferences.island_only;
+    let started = [preferences.menu_bar, preferences.desktop_widgets, preferences.app_switcher,
+        preferences.claude_usage_oauth, standalone];
+    let mut cfg = preferences.clone();
+    cfg.apply_island_only();
+    frame_pacing::configure(cfg.animation_fps, cfg.adaptive_effects);
 
     gfx::set_material(cfg.glass);
     menubar::WINDOWS_LOGO.store(cfg.windows_logo,std::sync::atomic::Ordering::Relaxed);
@@ -1318,56 +1505,53 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
         taskbar::hide();
     } else {taskbar::recover();}
     let hwnd = dock::create_window();
-    dropfiles::register(hwnd);
+    if !standalone { dropfiles::register(hwnd); }
     let genie = cfg.genie.then(genie::Genie::new);
-    let bar = cfg.menu_bar.then(|| {
-        let mut b = menubar::MenuBar::new(menubar::create_window(), cfg.tray_icons, cfg.ai_usage, cfg.battery_percent);
-        b.set_solid_option(cfg.menu_bar_solid);
-        b.set_reduce_motion(cfg.reduce_motion);
-        b
-    });
+    let bar = create_bar(&cfg);
     if cfg.menu_bar && cfg.ai_usage {
         ai_usage::start(cfg.claude_limit_5h, cfg.claude_usage_oauth, || {});
     }
     let want_widgets = cfg.desktop_widgets;
     let want_switcher = cfg.app_switcher;
-    let started = [cfg.menu_bar, want_widgets, want_switcher, cfg.claude_usage_oauth];
-    let home=display::dock_monitor(config::DockEdge::parse(&cfg.dock_position));
-    let mut app = App { dock: Dock::new(hwnd, cfg, home), secondary: Vec::new(), genie, bar, fly: None, win: None, win_widgets: false, fullscreen: false, fs_window: None, bar_away: false, explorer_pid: taskbar::explorer_pid(), desktop_pending:false, started };
+    let home = if standalone { display::Display::primary() } else { display::dock_monitor(config::DockEdge::parse(&cfg.dock_position)) };
+    let mut app = App { island:Default::default(),dock: Dock::new(hwnd, preferences, home), secondary: Vec::new(), genie, bar, fly: None, win: None, win_widgets: false, fullscreen: false, fs_window: None, bar_away: false, explorer_pid: taskbar::explorer_pid(), desktop_pending:false, started };
     app.apply_genie_timing();
-    if app.dock.config().launchpad_style == "classic" {
+    if !standalone && cfg.launchpad_style == "classic" {
         flyout::warm_backdrop(); // only the full-screen Launchpad draws over it (~8 MB at 1080p)
     }
     if let Some(b) = app.bar.as_mut() {
         b.start(); // reserve the top strip before the dock measures the work area
     }
-    app.dock.start();
-    app.reconcile_displays();
+    if standalone { app.dock.listen_for_shell_events(); } else { app.dock.start(); }
+    app.start_island();
+    if !standalone { app.reconcile_displays(); }
     if want_widgets {
         widgets::reduce_motion(app.dock.cfg.reduce_motion);
         widgets::start(); // after the bar and dock reserved their strips, so the work area is final
     }
+    frame_stats::init();
     if want_switcher {
         switcher::set_backtick(app.dock.config().alt_backtick);
         switcher::start();
     }
     // Hover previews belong to Dock, independently of Alt+Tab.
-    fan::start();
-    picker::start();
-    winkey::set(app.dock.cfg.win_spotlight||app.dock.cfg.win_launchpad);
-    snow::sync(app.dock.config());
-
     hang::watch(hwnd);
-    support::start();
-    update::start(app.dock.cfg.update_check);
-    stage::set_sidebar(app.dock.cfg.stage_sidebar);
-    dock::quick::startup(&mut app.dock);
-    if app.dock.cfg.quick.trigger==0 && (app.dock.cfg.stage_manager || std::env::args_os().any(|a|a=="--stage")) {
+    if !standalone {
+        fan::start();
+        picker::start();
+        winkey::set(cfg.win_spotlight || cfg.win_launchpad);
+        snow::sync(app.dock.config());
+        support::start();
+        update::start(cfg.update_check);
+        stage::set_sidebar(cfg.stage_sidebar);
+        dock::quick::startup(&mut app.dock);
+    }
+    if !standalone && app.dock.cfg.quick.trigger==0 && (app.dock.cfg.stage_manager || std::env::args_os().any(|a|a=="--stage")) {
         stage::startup();
         app.dock.cfg.stage_manager=stage::enabled();
         app.update_fullscreen();
     }
-    if std::env::args_os().any(|a|a=="--quick-editor") {
+    if !standalone && std::env::args_os().any(|a|a=="--quick-editor") {
         app.open_settings();
         if let Some(w)=app.win.as_mut().filter(|_|!app.win_widgets){
             w.quick_editor(dock::quick::editor_slots(&mut app.dock));
@@ -1378,22 +1562,28 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
     if let Some(g) = app.genie.as_mut() {
         g.start();
     }
-    let hooks: Vec<HWINEVENTHOOK> = [EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MINIMIZESTART]
+    let hook_events: &[u32] = if standalone { &[EVENT_SYSTEM_FOREGROUND] }
+        else { &[EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MINIMIZESTART] };
+    let hooks: Vec<HWINEVENTHOOK> = hook_events
         .iter()
         .map(|&e| unsafe { SetWinEventHook(e, e, None, Some(on_win_event), 0, 0, WINEVENT_SKIPOWNPROCESS) })
         .collect();
 
     unsafe {
-        if app.dock.cfg.spotlight_hotkey && !set_spotlight_hotkey(true){
+        if cfg.spotlight_hotkey && !set_spotlight_hotkey(true){
             app.dock.cfg.spotlight_hotkey=false;
             if let Some(w)=app.win.as_mut().filter(|_|!app.win_widgets){w.sync_settings(&app.dock.cfg);}
         }
         // Optional target for Windows precision touchpad gesture mapping.
         use windows::Win32::UI::Input::KeyboardAndMouse::{RegisterHotKey,MOD_CONTROL,MOD_ALT,MOD_NOREPEAT,VK_F3};
-        let notices_key=RegisterHotKey(HWND::default(),3,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,b'N' as u32).is_ok();
-        let overview_key=RegisterHotKey(HWND::default(),2,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_F3.0 as u32).is_ok();
+        let notices_key=!standalone && RegisterHotKey(HWND::default(),3,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,b'N' as u32).is_ok();
+        let overview_key=!standalone && RegisterHotKey(HWND::default(),2,MOD_CONTROL|MOD_ALT|MOD_NOREPEAT,VK_F3.0 as u32).is_ok();
+        drop(cfg);
         let mut msg = MSG::default();
         let mut scans = Vec::new();
+        let mut events = Vec::new();
+        let mut stage_clock = frame_stats::FrameClock::default();
+        let mut frames = frame_pacing::Frames::default();
         'run: loop {
             let animating = desktop_slide::active() || app.genie.as_ref().is_some_and(|g|g.busy());
             widgets::window_motion(animating);
@@ -1402,7 +1592,7 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
                 app.desktop_pending=false;
                 app.keep_over_desktop(GetForegroundWindow());
             }
-            if !scans.is_empty() && !animating {
+            if !scans.is_empty() && !animating && !app.genie.as_ref().is_some_and(|g| g.cover_armed()) {
                 for source in scans.drain(..) {
                     if source == app.dock.hwnd || app.secondary.iter().any(|d| d.hwnd == source) {
                         push(Ev::Dock(source, DockEv::Refresh));
@@ -1410,13 +1600,17 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
                 }
             }
             if !app.awake() && EVENTS.with(|q|q.borrow().is_empty()) {
+                frames.idle();
+                stage_clock.idle();
                 // asleep: block until something happens
                 hang::mark(hang::IDLE, 0, 0);
                 if GetMessageW(&mut msg, HWND::default(), 0, 0).0 <= 0 {
-                    break;
+                    if app.begin_island_exit(true){break;}
+                    continue 'run;
                 }
                 if msg.message == WM_HOTKEY {
-                    if msg.wParam.0==1 {push(Ev::Spotlight);}
+                    if msg.hwnd.is_invalid() && island::is_hotkey(msg.wParam.0){island::send(island::Event::Hotkey(msg.wParam.0 as i32,msg.lParam.0 as u32));}
+                    else if msg.wParam.0==1 {push(Ev::Spotlight);}
                     else if msg.wParam.0==winkey::SPOTLIGHT_TAP {
                         if app.dock.cfg.win_launchpad {push(Ev::WinApps)}
                         else if app.dock.cfg.win_spotlight {push(Ev::Spotlight)}
@@ -1430,16 +1624,19 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
             }
             // Do not let a flood of window messages monopolize a display frame.
             // Never drop input or timer messages: resume the pump on the next frame.
-            let pumping = animating.then(std::time::Instant::now);
+            // 高频消息不能挤掉 Dock、台前调度和弹层的下一帧。不要将它们算作窗口最小化。
+            let pumping = app.awake().then(std::time::Instant::now);
             // Let a pending caption press prepare the overlay before draining
             // unrelated paint/timer messages. Keep the event order intact.
             while !EVENTS.with(|q|matches!(q.borrow().last(),Some(Ev::Genie(genie::GenieEv::Down(..)) | Ev::MinimizeStart(_))))
                 && PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
                 if msg.message == WM_QUIT {
-                    break 'run;
+                    if app.begin_island_exit(true){break 'run;}
+                    continue 'run;
                 }
                 if msg.message == WM_HOTKEY {
-                    if msg.wParam.0==1 {push(Ev::Spotlight);}
+                    if msg.hwnd.is_invalid() && island::is_hotkey(msg.wParam.0){island::send(island::Event::Hotkey(msg.wParam.0 as i32,msg.lParam.0 as u32));}
+                    else if msg.wParam.0==1 {push(Ev::Spotlight);}
                     else if msg.wParam.0==winkey::SPOTLIGHT_TAP {
                         if app.dock.cfg.win_launchpad {push(Ev::WinApps)}
                         else if app.dock.cfg.win_spotlight {push(Ev::Spotlight)}
@@ -1452,23 +1649,23 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
                 DispatchMessageW(&msg);
                 if pumping.is_some_and(|t|t.elapsed().as_micros() >= 1800) { break; }
             }
-            loop {
-                let events: Vec<Ev> = EVENTS.with(|q| q.borrow_mut().drain(..).collect());
-                if events.is_empty() {
-                    break;
-                }
-                for e in events {
+            while take_event_batch(&mut events) {
+                for e in events.drain(..) {
+                    if app.island.exit.waiting {
+                        if app.wait_for_island_exit(&e){break 'run;}
+                        continue
+                    }
                     let busy = desktop_slide::active() || app.genie.as_ref().is_some_and(|g|g.busy());
                     // Defer shell enumeration until the entire animation burst ends.
                     if let Ev::Dock(source, DockEv::Refresh) = &e {
-                        if busy {
+                        if busy || app.genie.as_ref().is_some_and(|g| g.cover_armed()) {
                             if !scans.contains(source) { scans.push(*source); }
                             continue;
                         }
                     }
                     hang::event(ev_kind(&e));
                     hang::mark(hang::EVENT, ev_kind(&e), 0);
-                    if !app.handle(e) {
+                    if !app.handle(e) && app.begin_island_exit(false) {
                         break 'run;
                     }
                 }
@@ -1479,32 +1676,81 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
             }
             if app.awake() {
                 let t0 = std::time::Instant::now();
+                frames.begin(t0);
+                let island_frame = island::motion::frame(t0);
                 hang::mark(hang::FRAME, 0, 0);
-                if app.dock.awake {
-                    app.dock.frame();
+                if !standalone {
+                    app.dock.advance_if_due(&mut frames, 0);
+                    for (index, dock) in app.secondary.iter_mut().enumerate() {
+                        dock.advance_if_due(&mut frames, index + 1);
+                    }
+                    dock::quick::frame(&mut frames);
+                    widgets::anim_tick(&mut frames);
                 }
-                for d in &mut app.secondary { if d.awake { d.frame(); } }
-                // an opening or moving flyout steps with the screen too
-                for f in [app.fly.as_mut(), app.win.as_mut()].into_iter().flatten() {
-                    if f.animating() {
-                        f.anim_tick();
+                if let Some(bar) = app.bar.as_mut().filter(|b| b.frame_due(&mut frames)) {
+                    let start = frame_stats::now_us();
+                    bar.anim_tick();
+                    if let Some(end) = bar.animation_deadline() { frames.wake_by(end); }
+                    frame_stats::since("bar_work", 0, start);
+                }
+                for f in [app.fly.as_mut(), app.win.as_mut(), app.island.extra.as_mut()].into_iter().flatten() {
+                    f.advance_if_due(&mut frames);
+                }
+                app.step_island(&mut frames,t0);
+                drop(island_frame);
+                if flyout::exit_window().is_some_and(|hwnd| frames.due(hwnd)) {
+                    flyout::exit_frame();
+                }
+                if stage::animating() {
+                    let start = frame_stats::now_us();
+                    if stage::frame(&mut frames) {
+                        frame_stats::since("stage_work", 0, start);
+                        stage_clock.tick("stage_tick_gap", 0);
+                    }
+                } else {
+                    stage_clock.idle();
+                }
+                if overview::opening() {
+                    let cancel = app.fullscreen || overview::awake() || app.genie.as_ref().is_some_and(|g| g.busy());
+                    if cancel || overview::opening_due(&mut frames) {
+                        overview::opening_frame(cancel);
                     }
                 }
-                if overview::opening(){overview::opening_frame(app.fullscreen || overview::awake() || app.genie.as_ref().is_some_and(|g|g.busy()));}
-                if desktop_slide::active() {desktop_slide::frame(app.fullscreen || overview::awake());}
-                overview::frame();
+                if desktop_slide::active() { desktop_slide::frame(app.fullscreen || overview::awake(), &mut frames); }
+                if overview::due(&mut frames) { overview::frame(); }
                 let t1 = std::time::Instant::now();
                 hang::mark(hang::GENIE, 0, 0);
-                if let Some(g) = app.genie.as_mut() {
-                    g.frame();
+                if let Some(g) = app.genie.as_mut().filter(|g| g.busy()) {
+                    g.frame_paced(&mut frames);
                 }
                 let t2 = std::time::Instant::now();
-                hang::mark(hang::FLUSH, 0, 0);
-                let _ = DwmFlush(); // pace to the compositor, one frame per refresh
-                genie::loop_times((t1 - t0).as_secs_f64() * 1e3, t2.elapsed().as_secs_f64() * 1e3);
+                frames.finish(t2);
+                // 混合刷新率下按各自截止时间唤醒。窗口交接必须保留真实合成确认。
+                if frames.needs_composition() {
+                    hang::mark(hang::FLUSH, 0, 0);
+                    let composition_start = frame_stats::now_us();
+                    let composed = DwmFlush().is_ok();
+                    frame_stats::since("composition_wait", 0, composition_start);
+                    desktop_slide::after_composition(composed);
+                    if let Some(g) = app.genie.as_mut() {
+                        g.after_composition(composed);
+                    }
+                    genie::loop_times((t1 - t0).as_secs_f64() * 1e3, t2.elapsed().as_secs_f64() * 1e3);
+                    if !composed {
+                        frame_pacing::wait_messages(std::time::Duration::from_millis(8));
+                    } else if t2.elapsed() < std::time::Duration::from_micros(200) && t0.elapsed() < std::time::Duration::from_millis(1) {
+                        // 屏幕关闭或远程桌面可能令合成器立即返回，避免对空场景忙等。
+                        frame_pacing::wait_messages(frames.remaining().min(std::time::Duration::from_millis(4)));
+                    }
+                } else if app.awake() && EVENTS.with(|q| q.borrow().is_empty()) {
+                    // 新输入会打断等待。唤醒后先分发消息，避免等下一张动画画面再处理按键。
+                    frame_pacing::wait_messages(frames.remaining());
+                }
             }
         }
+        app.stop_island();
         notes::shutdown();
+        flyout::finish_exit(None);
         desktop_slide::cancel();
         stage::off();
         overview::opening_frame(true);
@@ -1519,9 +1765,11 @@ Copy macdock.exe to a normal folder (for example %LOCALAPPDATA%\\Programs\\MacDo
             b.shutdown();
         }
         for d in &mut app.secondary { destroy_dock(d); }
-        dock::quick::stop();
+        if !standalone {
+            dock::quick::stop();
+            dropfiles::unregister(hwnd);
+        }
         app.dock.shutdown();
-        dropfiles::unregister(hwnd);
         taskbar::restore(false);
         let _ = DestroyWindow(hwnd);
     }

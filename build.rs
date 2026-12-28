@@ -9,6 +9,9 @@ use embed_manifest::manifest::DpiAwareness;
 use embed_manifest::{embed_manifest, new_manifest};
 use std::{env, fs, path::PathBuf};
 
+#[path = "packaging/island_identity.rs"]
+mod island_identity;
+
 const PRODUCT: &str = "MacDock";
 const DESCRIPTION: &str = "Dock and desktop controls";
 
@@ -38,6 +41,9 @@ fn main() {
     #[cfg(windows)]
     compile_genie();
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=packaging/island_identity.rs");
+    println!("cargo:rerun-if-changed=packaging/assets");
+    println!("cargo:rerun-if-env-changed=WINDOCK_ISLAND_PUBLISHER");
     if env::var_os("CARGO_CFG_WINDOWS").is_none() {
         return;
     }
@@ -45,7 +51,9 @@ fn main() {
         .heap_type(embed_manifest::manifest::HeapType::SegmentHeap)
         .dpi_awareness(DpiAwareness::PerMonitorV2);
     let target = env::var("TARGET").unwrap_or_default();
-    if !target.starts_with("x86_64-pc-windows-gnu") {
+    let gnu = target.starts_with("x86_64-pc-windows-gnu");
+    let publisher = env::var_os("WINDOCK_ISLAND_PUBLISHER");
+    if !gnu && publisher.is_none() {
         // MSVC (or anything else): let the crate hand the manifest to the linker as before.
         embed_manifest(manifest).expect("unable to embed manifest");
         return;
@@ -57,7 +65,21 @@ fn main() {
     let parts: Vec<u16> = tag.trim_end_matches("\";").split('.').map(|x|x.parse().unwrap()).collect();
     assert!((2..=3).contains(&parts.len()));
     let version = format!("{}.{}.{}.0", parts[0],parts[1],parts.get(2).unwrap_or(&0));
-    let obj = rsrc_object(&version_info(&version), manifest.to_string().as_bytes());
+    // Portable releases keep the original manifest. Only a publisher building a matching,
+    // externally located identity package opts in. OS consent stays a separate runtime step.
+    let mut xml = manifest.to_string();
+    if let Some(subject) = publisher {
+        let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+        xml = island_identity::prepare(&out, &xml, subject.to_str().expect("Invalid publisher"), &version)
+            .expect("unable to prepare the optional WinDock identity package");
+        println!("cargo:warning=Unsigned identity manifest in {}", out.join("island-identity").display());
+        if !gnu {
+            embed_manifest::embed_manifest_file(out.join("macdock-island.manifest"))
+                .expect("unable to embed the WinDock identity manifest");
+            return;
+        }
+    }
+    let obj = rsrc_object(&version_info(&version), xml.as_bytes());
     let path = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("macdock-rsrc.o");
     fs::write(&path, obj).expect("unable to write resource object");
     println!("cargo:rustc-link-arg-bins={}", path.display());

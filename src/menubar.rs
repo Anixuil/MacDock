@@ -3,8 +3,10 @@
 //! Center) and the clock. One layered window across the top of the primary screen with an acrylic accent
 //! behind it, reserved as an AppBar so maximized windows stop under it. Drawn only when something changes.
 
+mod island_input;
+
 use std::collections::HashMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tiny_skia::{Color, FillRule, LineCap, Paint, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform};
 use windows::core::w;
@@ -20,6 +22,7 @@ use windows::Win32::UI::Shell::{ABE_TOP, ABM_NEW, ABM_QUERYPOS, ABM_REMOVE, ABM_
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::gfx::{self, Font, Surface};
+use crate::island::{self, strip};
 use crate::menu::{self, Entry};
 use crate::shell::{self, Shell};
 use crate::{push, Ev};
@@ -27,6 +30,7 @@ use crate::{push, Ev};
 const H: f64 = 30.0;
 const FONT_PX: f64 = 13.75;
 const GLYPH_PX: f64 = 15.0;
+const LOGO_WIDTH: f64 = 15.0;
 const PAD_X: f64 = 9.5; // inside each button
 const GAP: f64 = 1.0; // between buttons
 const SIDE: f64 = 10.0; // from the screen edges
@@ -36,9 +40,7 @@ const TIMER_TICK: usize = 1;
 const TIMER_DISPLAY: usize = 2;
 /// a new wallpaper has faded in: read the desktop again
 const TIMER_WALLPAPER: usize = 3;
-/// the solid-menu-bar crossfade (about 150 ms of 16 ms steps)
-const TIMER_SOLID: usize = 4;
-const SOLID_STEP: f32 = 16.0 / 150.0;
+const SOLID_FADE_SECS: f32 = 0.150;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 
 const VK_CONTROL: u8 = 0x11;
@@ -48,11 +50,13 @@ const VK_F11: u8 = 0x7A;
 
 pub enum BarEv {
     Wheel(i32,i16),
+    IslandKey(u32, bool),
+    IslandRefocus,
 
     Move(i32,i32),
-    Down(i32),
+    Down(i32,usize),
     Leave,
-    Up(i32),
+    Up(i32,usize),
     RightUp(i32),
     Timer(usize),
     AppBar(usize, isize),
@@ -83,6 +87,8 @@ pub enum BarOpt {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Extra {
+    Island,
+    IslandWindow,
     Tray,
     Ai,
     Battery,
@@ -98,12 +104,12 @@ pub enum Extra {
 impl Extra {
     /// A panel of its own in the middle of the screen, not a drop-down under its menu bar item.
     pub fn centred(self) -> bool {
-        matches!(self, Extra::Settings | Extra::Launchpad | Extra::Spotlight)
+        matches!(self, Extra::Settings | Extra::Launchpad | Extra::Spotlight | Extra::IslandWindow)
     }
 
     /// A window of its own (traffic lights, stays open, can be dragged), not a drop-down.
     pub fn is_window(self) -> bool {
-        self == Extra::Settings
+        matches!(self, Extra::Settings | Extra::IslandWindow)
     }
 }
 
@@ -122,14 +128,162 @@ enum Item {
     Clock,
 }
 
-const TIMER_LIGHT:usize=5;
+const TIMER_ISLAND:usize=6;
 #[derive(Default)]
 struct BarLight {
     base:Option<Pixmap>,
     capsule:Option<(f32,f32)>,
     pointer:(f32,f32),
     down:bool,
-    ticking:bool,
+    last_step: Option<Instant>,
+}
+
+impl BarLight {
+    const RATE: f32 = 52.9;
+    const EPSILON: f32 = 0.2;
+
+    /// 只跟踪胶囊位移。指针在同一控件内移动仍按用户设置的节奏合并。
+    fn deadline(&self, target: (f32, f32)) -> Option<Instant> {
+        let start = self.last_step?;
+        let (x, width) = self.capsule?;
+        let error = (target.0 - x).abs() + (target.1 - width).abs();
+        if error <= Self::EPSILON || (target.0 - x).abs() > 150. { return None; }
+        let remaining = (error / Self::EPSILON).ln() / Self::RATE;
+        Some(start + Duration::from_secs_f32(remaining) + Duration::from_millis(1))
+    }
+
+    /// 原来每 12 ms 靠近 47%。用相同时间常数推进，反向时从已绘制的胶囊接续。
+    fn advance(&mut self, target: (f32, f32), now: Instant, reduced: bool) -> (f32, f32) {
+        let (x, w) = target;
+        let (a, b) = self.capsule.unwrap_or(target);
+        let elapsed = self.last_step.map(|t| now.saturating_duration_since(t).as_secs_f32());
+        let keep = elapsed.map_or(0., |dt| (-Self::RATE * dt).exp());
+        let remaining = ((x - a).abs() + (w - b).abs()) * keep;
+        let next = if !reduced && (x - a).abs() <= 150. && remaining > Self::EPSILON {
+            self.last_step = Some(now);
+            (x + (a - x) * keep, w + (b - w) * keep)
+        } else {
+            self.last_step = None;
+            target
+        };
+        self.capsule = Some(next);
+        next
+    }
+}
+
+/// 高光外缘有描边和抗锯齿。清理旧位置和新位置，包含两边的透明像素。
+fn light_bounds(old: (f32, f32), new: (f32, f32), dpi: f32, w: u32, h: u32) -> RECT {
+    let left = old.0.min(new.0) - 1.;
+    let right = (old.0 + old.1).max(new.0 + new.1) + 1.;
+    RECT {
+        left: ((left * dpi).floor() as i32 - 1).clamp(0, w as i32),
+        top: 0,
+        right: ((right * dpi).ceil() as i32 + 1).clamp(0, w as i32),
+        bottom: h as i32,
+    }
+}
+
+/// 菜单栏的缓存和 DIB 尺寸相同。只复制变化区，保留其余已提交的像素。
+fn copy_strip(dst: &mut [u8], src: &[u8], width: u32, rect: RECT) {
+    let stride = width as usize * 4;
+    for y in rect.top..rect.bottom {
+        let row = y as usize * stride;
+        let range = row + rect.left as usize * 4..row + rect.right as usize * 4;
+        dst[range.clone()].copy_from_slice(&src[range]);
+    }
+}
+
+#[test]
+fn light_tracks_elapsed_time_and_settles_at_any_refresh_rate() {
+    let start = Instant::now();
+    let sample = |hz: u32| {
+        let mut light = BarLight { capsule: Some((10., 55.)), last_step: Some(start), ..Default::default() };
+        for n in 1..=hz / 10 {
+            let now = start + Duration::from_secs_f64(n as f64 / hz as f64);
+            light.advance((110., 75.), now, false);
+        }
+        let mid = light.capsule.unwrap();
+        assert!(mid.0 < 110. && mid.0 > 100.);
+        let reversed = light.advance((30., 40.), start + Duration::from_millis(109), false);
+        assert!(reversed.0 < mid.0 && reversed.0 > 30.);
+        light.advance((30., 40.), start + Duration::from_millis(400), false);
+        assert_eq!(light.advance((30., 40.), start + Duration::from_millis(410), false), (30., 40.));
+        assert!(light.last_step.is_none());
+        mid
+    };
+    let reference = sample(60);
+    for hz in [30, 90, 120, 240] {
+        let v = sample(hz);
+        assert!((v.0 - reference.0).abs() + (v.1 - reference.1).abs() < 0.001);
+    }
+}
+
+#[test]
+fn menu_light_and_solid_finish_at_independent_deadlines() {
+    let start = Instant::now();
+    let mut bar = MenuBar::with_status(HWND::default(), false, false, false, (960., 540., 1.), None, Net::Off);
+    bar.slots = vec![Slot { item: Item::Logo, x: 90., w: 45. }];
+    bar.hover = Some(0);
+    bar.light.capsule = Some((10., 55.));
+    bar.light.last_step = Some(start);
+    bar.solid_last = Some(start);
+    bar.covered = true;
+    let first = bar.animation_deadline().unwrap();
+    assert!(first < start + Duration::from_millis(150));
+    assert_eq!(bar.light.advance((90., 45.), first, false), (90., 45.));
+    assert!(bar.light.last_step.is_none());
+    bar.step_solid(first);
+    let second = bar.animation_deadline().unwrap();
+    assert!(second > first && second <= start + Duration::from_millis(151));
+    bar.step_solid(second + Duration::from_micros(1));
+    assert!(!bar.animating());
+    assert!(bar.animation_deadline().is_none());
+}
+
+#[test]
+fn solid_fade_reverses_from_last_visible_mix() {
+    let mut bar = MenuBar::with_status(HWND::default(), false, false, false, (960., 540., 1.), None, Net::Off);
+    let start = Instant::now();
+    bar.covered = true;
+    bar.solid_last = Some(start);
+    bar.step_solid(start + Duration::from_millis(60));
+    assert!((bar.solid_mix - 0.4).abs() < 0.001 && bar.animating());
+    bar.covered = false;
+    bar.step_solid(start + Duration::from_millis(90));
+    assert!((bar.solid_mix - 0.2).abs() < 0.001);
+    bar.step_solid(start + Duration::from_millis(126));
+    assert_eq!(bar.solid_mix, 0.);
+    assert!(!bar.animating());
+}
+
+#[test]
+fn partial_light_matches_full_redraw_at_fractional_dpi() {
+    for dpi in [1., 1.25, 1.5, 2.] {
+        let mut bar = MenuBar::with_status(HWND::default(),false,false,false,(960.,540.,dpi),None,Net::Off);
+        let (w, h) = (bar.px(960.) as u32, bar.px(H) as u32);
+        bar.surface = Some(Surface::new(w, h).unwrap());
+        let mut background = Pixmap::new(w,h).unwrap();
+        background.fill(Color::from_rgba8(61,73,92,151));
+        bar.light.base = Some(background);
+        bar.hover = Some(0);
+        bar.reduce_motion = true;
+        for (x, width, down) in [(8.3, 45.2, false), (58.5, 110.7, true), (58.5,110.7,false), (923.,34.,false), (0.,31.,true)] {
+            bar.slots = vec![Slot { item: Item::Logo, x, w: width }];
+            bar.light.pointer = ((x + width / 2.) as f32, 12.);
+            bar.light.down = down;
+            bar.paint_light(false);
+            let partial = bar.surface.as_mut().unwrap().bytes().to_vec();
+            bar.paint_light(true);
+            assert!(partial == bar.surface.as_mut().unwrap().bytes(), "scale {dpi}, x {x}");
+        }
+    }
+}
+
+/// 仅在实色渐变期间缓存字形与阴影，图标、文字、屏幕或明暗状态变化时重绘。
+struct BarInk {
+    dark: bool,
+    content: Pixmap,
+    shadow: Option<Pixmap>,
 }
 
 struct Slot {
@@ -193,20 +347,32 @@ pub mod net {
         }
     }
 
-    /// The best connected network right now as (is Wi-Fi, reaches the internet); None when nothing is connected.
-    pub fn link() -> Option<(bool, bool)> {
+    /// 未联网与查询失败分开处理。读不到配置时不应显示断网提示。
+    pub(super) fn link() -> windows::core::Result<Option<(bool, bool)>> {
         use windows::Networking::Connectivity::ConnectionProfile;
-        let rate = |p: &ConnectionProfile| -> Option<(bool, bool, i32)> {
-            let l = p.GetNetworkConnectivityLevel().ok()?;
-            (l != NetworkConnectivityLevel::None).then(|| (p.IsWlanConnectionProfile().unwrap_or(false), l == NetworkConnectivityLevel::InternetAccess, l.0))
+        let rate = |p: &ConnectionProfile| -> windows::core::Result<Option<(bool, bool, i32)>> {
+            let level = p.GetNetworkConnectivityLevel()?;
+            Ok((level != NetworkConnectivityLevel::None).then(|| (
+                p.IsWlanConnectionProfile().unwrap_or(false),
+                level == NetworkConnectivityLevel::InternetAccess,
+                level.0,
+            )))
         };
-        if let Some((w, i, _)) = NetworkInformation::GetInternetConnectionProfile().ok().and_then(|p| rate(&p)) {
-            return Some((w, i));
+        if let Ok(profile) = NetworkInformation::GetInternetConnectionProfile() {
+            if let Ok(Some((wifi, internet, _))) = rate(&profile) {
+                return Ok(Some((wifi, internet)));
+            }
         }
-        // no internet profile: is anything connected at all (a LAN without internet, a Wi-Fi behind a portal)?
-        let all = NetworkInformation::GetConnectionProfiles().ok()?;
-        (0..all.Size().unwrap_or(0)).filter_map(|i| all.GetAt(i).ok()).filter_map(|p| rate(&p)).max_by_key(|r| (r.2, r.0)).map(|(w, i, _)| (w, i))
+        let all = NetworkInformation::GetConnectionProfiles()?;
+        let mut best = None;
+        for index in 0..all.Size()? {
+            if let Some(link) = rate(&all.GetAt(index)?)? {
+                best = [best, Some(link)].into_iter().flatten().max_by_key(|r| (r.2, r.0));
+            }
+        }
+        Ok(best.map(|(wifi, internet, _)| (wifi, internet)))
     }
+
 
     /// On a wired (or other non-Wi-Fi) connection.
     pub fn wired() -> bool {
@@ -217,15 +383,34 @@ pub mod net {
     }
 }
 
-fn read_net() -> Net {
-    match net::link() {
+fn read_net() -> Option<Net> {
+    Some(match net::link().ok()? {
         None => Net::Off,
         Some((true, true)) => Net::Wifi(net::current().map_or(3, |c| c.1)),
         Some((false, true)) => Net::Wired,
         Some((true, false)) => Net::WifiLimited,
         Some((false, false)) => Net::WiredLimited,
-    }
+    })
 }
+
+fn sample_net() {
+    let code = match read_net() {
+        Some(Net::Wifi(b)) => b.min(3),
+        Some(Net::Wired) => 4,
+        Some(Net::Off) => 5,
+        Some(Net::WifiLimited) => 6,
+        Some(Net::WiredLimited) => 7,
+        None => u8::MAX,
+    };
+    NET.store(code, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 独立模式没有菜单栏轮询，沿用程序坞的网络变化订阅，不在绘制帧里查询 WinRT。
+pub(crate) fn island_offline(standalone: bool) -> bool {
+    let current = if standalone { dock_net() } else { net_now() };
+    current == Some(Net::Off)
+}
+
 
 /// The network icon's state, read every 5 s on a thread of its own. The WinRT calls take ~7 ms on the UI
 /// thread (measured 27 Nov 2026), which held up a dock frame every 5 s; here they hold up nothing.
@@ -235,14 +420,10 @@ static NET: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::M
 pub(crate) fn dock_net()->Option<Net>{
     use windows::Networking::Connectivity::{NetworkInformation,NetworkStatusChangedEventHandler};
     static INIT:std::sync::Once=std::sync::Once::new();
-    fn sample(){
-        let code=match read_net(){Net::Wifi(n)=>n.min(3),Net::Wired=>4,Net::Off=>5,Net::WifiLimited=>6,Net::WiredLimited=>7};
-        NET.store(code,std::sync::atomic::Ordering::Relaxed);
-    }
     INIT.call_once(||{
-        let handler=NetworkStatusChangedEventHandler::new(|_|{sample();Ok(())});
+        let handler=NetworkStatusChangedEventHandler::new(|_|{sample_net();Ok(())});
         let _=NetworkInformation::NetworkStatusChanged(&handler);
-        sample();
+        sample_net();
     });
     net_now()
 }
@@ -255,14 +436,8 @@ fn watch_net() {
                 let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
             }
             loop {
-                let c = match read_net() {
-                    Net::Wifi(b) => b.min(3),
-                    Net::Wired => 4,
-                    Net::Off => 5,
-                    Net::WifiLimited => 6,
-                    Net::WiredLimited => 7,
-                };
-                NET.store(c, std::sync::atomic::Ordering::Relaxed);
+                sample_net();
+
                 std::thread::sleep(Duration::from_secs(5));
             }
         });
@@ -516,11 +691,26 @@ pub fn heal_login() {
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     let x = (l.0 & 0xFFFF) as i16 as i32;
     match msg {
+        island::api::WAKE | crate::widget_data::WM_WIDGET_DATA => island::send(island::Event::Wake),
+        WM_GETOBJECT=>if let Some(result)=island::accessibility::get_object(h,w,l){return result},
+        island::accessibility::INVOKE|island::accessibility::FOCUS=>{
+            island::send(island::Event::Accessible(h.0 as isize,w.0 as u32,msg==island::accessibility::FOCUS));
+            return LRESULT(0)
+        }
+        WM_NCDESTROY=>island::accessibility::remove(h),
+        WM_DEVICECHANGE => island::send(island::Event::Devices),
         WM_MOUSEWHEEL => { let mut pt=POINT{x,y:0};unsafe{let _=windows::Win32::Graphics::Gdi::ScreenToClient(h,&mut pt);}push(Ev::Bar(BarEv::Wheel(pt.x,(w.0>>16) as i16))); },
         WM_MOUSEMOVE => push(Ev::Bar(BarEv::Move(x,(l.0>>16) as i16 as i32))),
-        WM_LBUTTONDOWN => push(Ev::Bar(BarEv::Down(x))),
+        WM_LBUTTONDOWN => push(Ev::Bar(BarEv::Down(x,crate::frame_stats::now_us()))),
         WM_MOUSELEAVE => push(Ev::Bar(BarEv::Leave)),
-        WM_LBUTTONUP => push(Ev::Bar(BarEv::Up(x))),
+        WM_SETFOCUS => push(Ev::Bar(BarEv::IslandRefocus)),
+        WM_KILLFOCUS => island::send(island::Event::StripFocus(None)),
+        WM_KEYDOWN if matches!(w.0, 9 | 13 | 27 | 32 | 37 | 39) => {
+            let reverse = windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(VK_SHIFT as i32) < 0;
+            push(Ev::Bar(BarEv::IslandKey(w.0 as u32, reverse)));
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP => push(Ev::Bar(BarEv::Up(x,crate::frame_stats::now_us()))),
         WM_RBUTTONUP => push(Ev::Bar(BarEv::RightUp(x))),
         WM_TIMER => push(Ev::Bar(BarEv::Timer(w.0))),
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
@@ -530,6 +720,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             return LRESULT(1);
         }
         WM_SETTINGCHANGE if w.0 == SPI_SETDESKWALLPAPER.0 as usize => push(Ev::Bar(BarEv::Wallpaper)),
+        WM_SETTINGCHANGE|WM_THEMECHANGED=>island::send(island::Event::Theme),
         WM_DPICHANGED => {
             push(Ev::Bar(BarEv::Display));
             return LRESULT(0); // we place ourselves
@@ -557,6 +748,96 @@ pub fn create_window() -> HWND {
             w!("MacDockMenuBar"), w!("Menu Bar"), WS_POPUP, 0, 0, 1, 1, HWND::default(), HMENU::default(), hinst, None,
         )
         .unwrap()
+    }
+}
+
+/// 在隐藏原生窗口中走实际消息路由。不开启 AppBar、桌面捕获、网络订阅或音量控制。
+#[cfg(test)]
+#[test]
+fn island_pointer_opens_once_only_after_a_complete_click_and_never_eats_adjacent_space(){
+    let hwnd=create_window();
+    let mut bar=MenuBar::with_status(hwnd,true,true,true,(1560.,1040.,2.),Some((100,true,true)),Net::Wifi(4));
+    bar.app_name="ChatGPT".into();
+    bar.clock="12月26日 周六  23:45".into();
+    bar.reduce_motion=true;
+    let prefs=island::settings::Settings::default();
+    bar.set_island(Some(island::state::summarize(&prefs,&[],false)),false);
+    let rect=bar.island.zone().unwrap();
+    let x=(rect.left+rect.right)/2;
+    assert_eq!(x,1560);
+    assert!(bar.slot_at(x).is_none());
+    let dispatch=|bar:&mut MenuBar,msg:u32,x:i32|{
+        unsafe{SendMessageW(hwnd,msg,WPARAM(0),LPARAM((x|(20<<16)) as isize));}
+        let ev=crate::EVENTS.with(|q|q.borrow_mut().pop());
+        let Some(Ev::Bar(input))=ev else{panic!("missing menu message {msg}")};
+        assert!(bar.handle(input).is_none());
+    };
+    let take=||crate::EVENTS.with(|q|std::mem::take(&mut *q.borrow_mut()));
+    take();
+    dispatch(&mut bar,WM_MOUSEMOVE,x);
+    assert!(bar.island.hovered);
+    assert!(take().is_empty());
+    dispatch(&mut bar,WM_LBUTTONDOWN,x);
+    assert!(bar.island.pressed&&take().is_empty());
+    dispatch(&mut bar,WM_LBUTTONUP,x);
+    assert!(matches!(take().as_slice(),[Ev::Island(island::Event::Activate(island::banner::Hit::Clock))]));
+    dispatch(&mut bar,WM_LBUTTONDOWN,x);
+    dispatch(&mut bar,WM_MOUSELEAVE,x);
+    dispatch(&mut bar,WM_LBUTTONUP,x);
+    assert!(take().is_empty());
+    dispatch(&mut bar,WM_RBUTTONUP,x);
+    assert!(matches!(take().as_slice(),[Ev::Island(island::Event::Settings)]));
+    assert!(bar.handle(BarEv::Wheel(x,120)).is_none());
+    assert!(matches!(take().as_slice(),[Ev::Island(island::Event::Cycle(120))]));
+    dispatch(&mut bar,WM_LBUTTONDOWN,x);
+    bar.set_island(None,false);
+    dispatch(&mut bar,WM_LBUTTONUP,x);
+    assert!(bar.island.zone().is_none()&&take().is_empty());
+    assert!(!unsafe{IsWindowVisible(hwnd).as_bool()});
+    bar.stop_island();
+    unsafe{DestroyWindow(hwnd).unwrap();}
+}
+
+#[cfg(test)]
+mod standalone_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_island_intercepts_input_without_menu_slots() {
+        for (width, dpi) in [(640., 1.), (960., 1.25), (1560., 2.)] {
+            let mut bar = MenuBar::with_status(HWND::default(), false, false, false, (width, 960., dpi), None, Net::Off);
+            bar.standalone = true;
+            bar.reduce_motion = true;
+            bar.set_solid_option(true);
+            bar.set_over_app(true);
+            assert!(!bar.solid_opt && !bar.over_app);
+            bar.layout();
+            assert!(bar.slots.is_empty());
+            let (w, h) = (bar.px(width) as u32, bar.px(H) as u32);
+            let mut summary = island::state::summarize(&island::settings::Settings::default(), &[], false);
+            for rest in [0, 1, 2] {
+                summary.rest = rest;
+                bar.island.update(Some(summary.clone()));
+                let pm = bar.render_pixels(w, h);
+                let zone = bar.island.zone().unwrap();
+                assert_eq!(zone.left + zone.right, w as i32);
+                assert!(bar.island.hit(w as i32 / 2));
+                for row in pm.data().chunks_exact(w as usize * 4) {
+                    for (x, pixel) in row.chunks_exact(4).enumerate() {
+                        let inside = (zone.left..zone.right).contains(&(x as i32));
+                        if inside {
+                            assert!(pixel[3] > 0);
+                        } else if rest == 2 || x < w as usize / 4 || x >= w as usize * 3 / 4 {
+                            assert_eq!(pixel[3], 0);
+                        }
+                    }
+                }
+                assert_eq!(pm.data().chunks_exact(4).any(|p| p[3] > 1), rest != 2);
+            }
+            bar.island.update(None);
+            assert!(bar.render_pixels(w, h).data().iter().all(|&b| b == 0));
+            assert!(bar.island.zone().is_none());
+        }
     }
 }
 
@@ -665,6 +946,13 @@ fn contextual_menus_follow_executable() {
 
 pub struct MenuBar {
     pub hwnd: HWND,
+    standalone: bool,
+    pub(crate) island: strip::Strip,
+    island_period: u32,
+    island_drop: bool,
+    island_down: Option<island::banner::Hit>,
+    preview_hover: Option<island_input::PreviewHover>,
+    island_keyboard: island_input::Keyboard,
     shell: Shell,
     dpi: f64,
     screen_w: f64,
@@ -704,38 +992,60 @@ pub struct MenuBar {
     solid_opt: bool,      // Settings: go solid while a maximized window is under the bar
     covered: bool,        // such a window is under the bar now
     solid_mix: f32,       // 0 = the usual bar, 1 = solid; crossfades to `covered`
+    solid_last: Option<Instant>,
+    solid_ink: Option<BarInk>,
     solid_dark: bool,     // the colour the solid bar takes: dark in Windows dark mode
     reduce_motion: bool,  // snap instead of crossfading
 }
 
 impl MenuBar {
+    /// Reuse the strip's input, accessibility and animation host without a shell AppBar.
+    pub(crate) fn new_standalone(hwnd: HWND) -> Self {
+        let mut host = Self::with_status(hwnd, false, false, false, crate::dock::primary_screen(), None, Net::Off);
+        host.standalone = true;
+        host
+    }
+
+    pub(crate) fn standalone(&self) -> bool {
+        self.standalone
+    }
+
     pub fn new(hwnd: HWND, tray: bool, ai: bool, battery_pct: bool) -> MenuBar {
         let (sw, sh, dpi) = crate::dock::primary_screen();
         let b = power();
-        let n = read_net();
+        let n = read_net().unwrap_or(Net::Off);
         watch_net();
+        Self::with_status(hwnd,tray,ai,battery_pct,(sw,sh,dpi),b,n)
+    }
+
+    fn with_status(hwnd:HWND,tray:bool,ai:bool,battery_pct:bool,screen:(f64,f64,f64),b:Option<(u8,bool,bool)>,n:Net)->Self {
+        let (sw,sh,dpi)=screen;
         MenuBar {
+            standalone: false, island: Default::default(), island_period: 0, island_drop: false,
+            island_down: None, preview_hover: None, island_keyboard: Default::default(),
             hwnd, shell: Shell::default(), dpi, screen_w: sw, screen_h: sh, appbar: false, hidden: false, over_app: false, tray, battery_pct,
             ai, ai_gen: u64::MAX, ai_pct: None, ai_available: false, ai_active: false,
             surface: None, dark_text: false, slots: Vec::new(), light:BarLight::default(), hover: None, open: None, target: HWND::default(),
             profile: AppMenu::Generic, target_pid:0, app_name: "File Explorer".into(), names: HashMap::new(), clock: clock_text(), battery: b, net: n,
             tracking: false, dirty: true, auto_hide_dock: false,dock_hidden:false, effect: 0,
             solid_opt: false, covered: false, solid_mix: 0.0, solid_dark: false, reduce_motion: false,
+            solid_last: None, solid_ink: None,
         }
     }
 
     pub fn start(&mut self) {
-        self.load_frost();
-        unsafe {
-            SetTimer(self.hwnd, TIMER_TICK, 1000, None);
-            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+        if !self.standalone() {
+            self.load_frost();
+            unsafe { SetTimer(self.hwnd, TIMER_TICK, 1000, None); }
         }
+        unsafe { let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE); }
         self.place();
         self.on_foreground(unsafe { GetForegroundWindow() });
         self.render();
     }
 
     pub fn shutdown(&mut self) {
+        self.stop_island();
         self.unreserve();
         unsafe {
             let _ = DestroyWindow(self.hwnd);
@@ -771,6 +1081,7 @@ impl MenuBar {
     }
 
     fn reserve(&mut self) {
+        if self.standalone() { return; }
         let mut d = self.appbar_data();
         unsafe {
             if !self.appbar {
@@ -813,6 +1124,7 @@ impl MenuBar {
     /// video one moment and white on a bright page the next. So there it gets a dark strip of its own and white
     /// content, like the macOS menu bar over a full-screen app.
     pub fn set_over_app(&mut self, on: bool) {
+        if self.standalone() { return; }
         if on != self.over_app {
             self.over_app = on;
             self.dirty = true;
@@ -826,14 +1138,25 @@ impl MenuBar {
             return;
         }
         self.hidden = on;
+        if on {
+            self.stop_island();
+            self.end_light();
+            self.hover = None;
+            self.tracking = false;
+            self.solid_last = None;
+            self.solid_ink = None;
+            self.solid_mix = self.covered as u8 as f32;
+        }
         unsafe {
             if on {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
                 let _ = KillTimer(self.hwnd, TIMER_TICK);
             } else {
-                SetTimer(self.hwnd, TIMER_TICK, 1000, None);
                 let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
-                self.tick();
+                if !self.standalone() {
+                    SetTimer(self.hwnd, TIMER_TICK, 1000, None);
+                    self.tick();
+                }
                 self.dirty = true;
                 self.render();
             }
@@ -841,7 +1164,7 @@ impl MenuBar {
     }
 
     pub fn on_foreground(&mut self, h: HWND) {
-        if h.0.is_null() {
+        if self.standalone() || h.0.is_null() {
             return;
         }
         let pid = shell::window_pid(h);
@@ -893,7 +1216,7 @@ impl MenuBar {
     /// Clock every second; battery too; the network every 5 s.
     fn tick(&mut self) {
         // The compositor owns the last presented frame. Recreate staging on demand.
-        if !self.tracking && self.open.is_none() && !self.light.ticking && !self.dirty {
+        if !self.tracking && self.open.is_none() && !self.animating() && !self.dirty && self.island_period==0 {
             self.surface=None;
         }
         let c = clock_text();
@@ -939,11 +1262,21 @@ impl MenuBar {
 
     pub fn handle(&mut self, e: BarEv) -> Option<BarAct> {
         match e {
-            BarEv::Down(x) => {
+            BarEv::IslandRefocus => self.resume_island_focus(),
+            BarEv::IslandKey(key, reverse) => self.island_key(key, reverse),
+            BarEv::Down(x,queued) if self.island.hit(x) => {
+                island::metrics::strip_input(queued);
+                self.island_down = self.island_hit(x);
+                self.island.pressed=true;
+                self.paint_island();
+            }
+            BarEv::Down(x,_) => {
+                self.island_down = None;
+                self.island.pressed=false;
                 if self.light_slot(self.slot_at(x)).is_some(){
                     self.light.down=true;
                     self.hover=self.slot_at(x);
-                    self.paint_light();
+                    self.paint_light(false);
                 }
             }
             BarEv::Move(x,y) => {
@@ -955,20 +1288,28 @@ impl MenuBar {
                     self.tracking = true;
                 }
                 let h = self.slot_at(x);
+                let island_hover=h.is_none() && self.island.hit(x);
+                if island_hover {self.island.pointer(x as f32/self.dpi as f32,y as f32/self.dpi as f32);}
+                if self.island.hovered!=island_hover {
+                    island::metrics::begin(island::metrics::Lane::Strip);
+                    self.island.hovered=island_hover;
+                    self.dirty=true;
+                }
+                self.update_preview_hover(island_hover.then_some(x));
                 let left=self.light_slot(h).is_some();
                 let was_left=self.light_slot(self.hover).is_some();
                 if h!=self.hover && (!left || !was_left) {self.dirty=true;}
                 self.hover=h;
                 if left {
                     self.light.pointer=(x as f32/self.dpi as f32,y as f32/self.dpi as f32);
-                    if !self.light.ticking {
-                        self.light.ticking=unsafe{SetTimer(self.hwnd,TIMER_LIGHT,12,None)!=0};
-                        if !self.light.ticking {self.dirty=true;}
-                    }
+                    self.light.last_step.get_or_insert_with(Instant::now);
                 } else {self.end_light();}
             }
-            BarEv::Timer(TIMER_LIGHT) => self.paint_light(),
+            BarEv::Timer(TIMER_ISLAND) if self.island_period != 0 => {self.paint_island();}
+            BarEv::Timer(island_input::PREVIEW_TIMER) => self.reveal_hovered_preview(Instant::now()),
             BarEv::Leave => {
+                if self.island.reset_pointer(){self.dirty=true;}
+                self.update_preview_hover(None);
                 self.end_light();
                 self.tracking = false;
                 if self.hover.is_some() {
@@ -976,13 +1317,25 @@ impl MenuBar {
                     self.dirty = true;
                 }
             }
-            BarEv::Up(x) => {
+            BarEv::Up(x,queued) => {
                 self.light.down=false;
+                // 按下后若离开、布局变化或岛暂时消失，这次松开也不能传给相邻菜单。
+                if let Some(down) = self.island_down.take() {
+                    let pressed=std::mem::take(&mut self.island.pressed);
+                    if pressed {island::metrics::strip_input(queued);}
+                    self.paint_island();
+                    if pressed && self.island_hit(x) == Some(down) {
+                        island::send(island::Event::Activate(down));
+                    }
+                    return None
+                }
                 let i = self.slot_at(x)?;
                 return self.click(i);
             }
+            BarEv::Wheel(x,d) if self.island.hit(x) => island::send(island::Event::Cycle(d)),
             BarEv::Wheel(x,d)=>{if matches!(self.slots[self.slot_at(x)?].item,Item::Cc){crate::sysctl::wheel_volume(d);}},
             BarEv::RightUp(x) => {
+                if self.island.hit(x) {island::send(island::Event::Settings);return None}
                 let i = self.slot_at(x)?;
                 match self.slots[i].item {
                     Item::Cc => shell::launch("ms-settings:sound"),
@@ -991,12 +1344,13 @@ impl MenuBar {
                     _ => {}
                 }
             }
-            BarEv::Timer(TIMER_TICK) => self.tick(),
+            BarEv::Timer(TIMER_TICK) if !self.standalone() => self.tick(),
             BarEv::Timer(TIMER_DISPLAY) => {
                 unsafe {
                     let _ = KillTimer(self.hwnd, TIMER_DISPLAY);
                 }
                 self.place();
+                if self.standalone() { island::send(island::Event::Wake); }
             }
             BarEv::Timer(TIMER_WALLPAPER) => {
                 unsafe { let _ = KillTimer(self.hwnd, TIMER_WALLPAPER); }
@@ -1004,7 +1358,6 @@ impl MenuBar {
                 crate::flyout::forget_backdrop();
                 self.load_frost();
             }
-            BarEv::Timer(TIMER_SOLID) => self.step_solid(),
             BarEv::Timer(_) => {}
             BarEv::Display => unsafe {
                 // let Windows settle (several messages arrive per change), then refit once
@@ -1021,6 +1374,7 @@ impl MenuBar {
             BarEv::Wallpaper => {
                 crate::gfx::forget_desktop();
                 crate::flyout::forget_backdrop();
+                if self.standalone() { return None; }
                 self.load_frost();
                 unsafe { SetTimer(self.hwnd, TIMER_WALLPAPER, 3500, None) };
                 self.render();
@@ -1032,6 +1386,7 @@ impl MenuBar {
 
     /// Settings: the solid mode is on or off. Off, a bar that is solid right now goes back to the usual look.
     pub fn set_solid_option(&mut self, on: bool) {
+        if self.standalone() { return; }
         self.solid_opt = on;
         if !on {
             self.set_covered(false);
@@ -1041,7 +1396,15 @@ impl MenuBar {
 
     /// Settings: Reduce motion snaps the solid bar instead of crossfading it.
     pub fn set_reduce_motion(&mut self, on: bool) {
+        if self.reduce_motion == on { return; }
         self.reduce_motion = on;
+        if on {
+            self.solid_last = None;
+            self.solid_mix = self.covered as u8 as f32;
+            self.light.last_step = None;
+        }
+        // 启动时尚没有布局。运行中切换则立即更新胶囊、命中范围及播放计时器。
+        if !self.slots.is_empty() || self.standalone() && self.surface.is_some() { self.redraw(); }
     }
 
     /// Once per refresh (main.rs, next to the fullscreen check): is a maximized window under the bar? Asks Windows
@@ -1064,24 +1427,57 @@ impl MenuBar {
         if on {
             self.solid_dark = crate::sysctl::system_dark();
         }
-        if self.reduce_motion {
+        if self.reduce_motion || self.hidden {
             self.solid_mix = if on { 1.0 } else { 0.0 };
+            self.solid_last = None;
             self.dirty = true;
         } else {
-            unsafe { SetTimer(self.hwnd, TIMER_SOLID, 16, None) };
+            self.solid_last = Some(Instant::now());
         }
     }
 
-    /// One frame of the crossfade; the timer stops once the bar has reached its state.
-    fn step_solid(&mut self) {
-        let target = if self.covered { 1.0 } else { 0.0 };
-        self.solid_mix = if self.solid_mix < target { (self.solid_mix + SOLID_STEP).min(target) } else { (self.solid_mix - SOLID_STEP).max(target) };
-        self.dirty = true;
-        if self.solid_mix == target {
-            unsafe {
-                let _ = KillTimer(self.hwnd, TIMER_SOLID);
-            }
+    /// 只调度正在变化的部分。稳定后的音波由低频消息推进，无需唤醒主动画循环。
+    pub fn animating(&self) -> bool {
+        !self.hidden && (self.solid_last.is_some() || self.light.last_step.is_some() || self.island.transitioning())
+    }
+
+    /// 三类运动共享菜单栏窗口，任一终点到达都要绘出它的最后一帧。
+    pub(crate) fn animation_deadline(&self) -> Option<Instant> {
+        if !self.animating() { return None; }
+        let solid = self.solid_last.map(|last| {
+            let amount = if self.covered { 1. - self.solid_mix } else { self.solid_mix };
+            last + Duration::from_secs_f32(amount * SOLID_FADE_SECS)
+        });
+        let light = self.light_slot(self.hover).and_then(|slot| self.light.deadline(slot));
+        [solid, light, self.island.animation_deadline()].into_iter().flatten().min()
+    }
+
+    pub fn frame_due(&self, frames: &mut crate::frame_pacing::Frames) -> bool {
+        self.animating() && match self.animation_deadline() {
+            Some(end) => frames.due_by(self.hwnd, end),
+            None => frames.due(self.hwnd),
         }
+    }
+
+    /// 与 Dock 和弹出面板共用所在屏幕的刷新机会。整条背景渐变时一次性合成全部前景。
+    pub fn anim_tick(&mut self) {
+        if self.hidden { return; }
+        if self.solid_last.is_some() {
+            self.step_solid(Instant::now());
+            self.present_bar();
+            return;
+        }
+        if self.island.transitioning() { self.paint_island(); }
+        if self.light.last_step.is_some() { self.paint_light(false); }
+        self.render();
+    }
+
+    fn step_solid(&mut self, now: Instant) {
+        let Some(last) = self.solid_last else { return };
+        let step = now.saturating_duration_since(last).as_secs_f32() / SOLID_FADE_SECS;
+        let target = if self.covered { 1.0 } else { 0.0 };
+        self.solid_mix = if self.covered { (self.solid_mix + step).min(target) } else { (self.solid_mix - step).max(target) };
+        self.solid_last = (self.solid_mix != target).then_some(now);
     }
 
     /// Draw again from scratch (the interface language changed).
@@ -1125,6 +1521,10 @@ impl MenuBar {
     /// Screen px span of an extra's button, for placing its flyout.
     pub fn extra_span(&self, e: Extra) -> Option<(i32, i32)> {
         let item = match e {
+            Extra::Island | Extra::IslandWindow => {
+                let area=self.island.target()?;
+                return Some((self.px(area.left() as f64),self.px(area.right() as f64)))
+            }
             Extra::Tray => Item::Chevron,
             Extra::Ai => Item::Ai,
             Extra::Battery => Item::Battery,
@@ -1144,6 +1544,128 @@ impl MenuBar {
 
     pub fn bottom_px(&self) -> i32 {
         self.px(H)
+    }
+
+    pub(crate) fn island_center(&self)->i32 {
+        self.island.target().map_or_else(|| self.px(self.screen_w*0.5),|s|self.px(s.center as f64))
+    }
+
+    /// 从已绘制的位置出发，不能使用菜单宽度还在变化时的终点。
+    pub(crate) fn island_anchor(&self)->Option<crate::flyout::island_fx::Anchor>{
+        if self.hidden{return None}
+        let span=self.island.visual_span()?;
+        Some(crate::flyout::island_fx::Anchor{
+            center:span.center*self.dpi as f32,width:span.width*self.dpi as f32,
+        })
+    }
+
+    pub(crate) fn island_music(&self)->Option<island::shared::Hero>{
+        if self.hidden{return None}
+        let mut origin=POINT::default();
+        if !unsafe{windows::Win32::Graphics::Gdi::ClientToScreen(self.hwnd,&mut origin).as_bool()}{return None}
+        self.island.music_anchor().map(|v|v.transform(1.,origin.x as f32,origin.y as f32))
+    }
+
+    pub(crate) fn island_handoff(&mut self,mask:island::shared::Mask)->bool{
+        if !self.island.set_handoff(mask){return !mask.any() || self.island.visual_span().is_some()}
+        self.paint_island()
+    }
+
+    pub(crate) fn set_island(&mut self,summary:Option<strip::Summary>,drop:bool) {
+        self.invalidate_island_target(summary.as_ref());
+        let changed=self.island.update(summary);
+        if changed || drop!=self.island_drop {
+            self.island_drop=drop;
+            self.dirty=true;
+            self.render();
+        }
+    }
+
+    fn stop_island(&mut self) {
+        island::metrics::idle(island::metrics::Lane::Strip);
+        island::accessibility::remove(self.hwnd);
+        self.island.clear_history();
+        if self.island_period!=0 {unsafe{let _=KillTimer(self.hwnd,TIMER_ISLAND);}}
+        self.island_period=0;
+        self.island.reset_pointer();
+        self.island.focused = None;
+        self.cancel_preview_hover();
+        self.island_keyboard = Default::default();
+        island::tools::drop_zone(self.hwnd,None);
+    }
+
+    pub(crate) fn schedule_island(&mut self) {
+        if self.hwnd.is_invalid(){return}
+        let period=if self.hidden{0}else{crate::frame_pacing::decoration_period(self.island.pulse_period())};
+        if period!=self.island_period {
+            unsafe{
+                if period==0 {let _=KillTimer(self.hwnd,TIMER_ISLAND);}
+                else if SetTimer(self.hwnd,TIMER_ISLAND,period,None)==0 {return}
+            }
+            self.island_period=period;
+        }
+    }
+
+    /// 菜单项和背景不变时只重画胶囊的旧、新边界并集。
+    fn paint_island(&mut self)->bool {
+        if self.hidden {return false}
+        let mut submitted=false;
+        let transitioning=self.island.transitioning();
+        if let Some(sf)=self.surface.as_mut(){
+            if let Some(rect)=self.island.paint(&mut sf.pixmap()){
+                if self.standalone {
+                    Self::keep_island_interactive(&mut sf.pixmap(), self.island.zone());
+                }
+                if let Some(base)=self.light.base.as_mut() {
+                    let width = sf.w;
+                    copy_strip(base.data_mut(), sf.bytes(), width, rect);
+                }
+                let ok=sf.present_dirty(self.hwnd,rect)||sf.try_present_alpha(self.hwnd,0,0,255);
+                submitted=ok;
+                island::metrics::present(island::metrics::Lane::Strip,ok,self.island.transitioning());
+            }
+        }else{self.dirty=true;}
+        self.schedule_island();
+        // 过渡结束后刷新两端命中范围。静止时或仅声波刷新时不反复注册 OLE。
+        if transitioning && !self.island.transitioning() {self.publish_island_bounds();}
+        submitted
+    }
+
+    fn island_space(&self)->strip::Space {
+        let mut space=strip::Space{screen:self.screen_w as f32,left:SIDE as f32,right:(self.screen_w-SIDE) as f32};
+        for slot in &self.slots {
+            if matches!(slot.item,Item::Logo|Item::App|Item::Menu(_)){
+                space.left=space.left.max((slot.x+slot.w+GAP) as f32);
+            }else{
+                space.right=space.right.min((slot.x-GAP) as f32);
+            }
+        }
+        space
+    }
+
+    fn compose_island(&mut self,pm:&mut Pixmap,dark_text:bool) {
+        let space=self.island_space();
+        self.island.prepare(pm,space,self.dpi as f32,dark_text,self.reduce_motion);
+        self.island.paint(&mut pm.as_mut());
+        if self.standalone() {
+            Self::keep_island_interactive(&mut pm.as_mut(), self.island.zone());
+        }
+        self.schedule_island();
+        self.publish_island_bounds();
+    }
+
+    // Layered windows pass alpha-zero pixels to the window beneath. Only the
+    // island needs a hit target when idle, even in the hidden-until-hover mode.
+    fn keep_island_interactive(pm: &mut tiny_skia::PixmapMut<'_>, zone: Option<RECT>) {
+        let Some(zone) = zone else { return };
+        let width = pm.width() as usize;
+        let left = zone.left.clamp(0, width as i32) as usize;
+        let right = zone.right.clamp(left as i32, width as i32) as usize;
+        for row in pm.data_mut().chunks_exact_mut(width * 4) {
+            for pixel in row[left * 4..right * 4].chunks_exact_mut(4) {
+                pixel[3] = pixel[3].max(1);
+            }
+        }
     }
 
     fn slot_at(&self, x_px: i32) -> Option<usize> {
@@ -1531,7 +2053,7 @@ impl MenuBar {
     /// Content width (DIPs) of each item.
     fn content_w(&self, it: Item) -> f64 {
         match it {
-            Item::Logo => 15.0,
+            Item::Logo => LOGO_WIDTH,
             Item::App => self.text_w(self.display_app_name(), self.font(600)),
             Item::Menu(m) => self.text_w(bar_caption(m), self.font(500)),
             Item::Chevron => 18.,
@@ -1549,6 +2071,7 @@ impl MenuBar {
     }
 
     fn layout(&mut self) {
+        if self.standalone() { return; }
         let mut slots = Vec::new();
         let mut x = SIDE;
         for it in [Item::Logo, Item::App, Item::Menu("File"), Item::Menu("Edit"), Item::Menu("View")].into_iter()
@@ -1589,28 +2112,28 @@ impl MenuBar {
     }
 
     fn end_light(&mut self){
-        if self.light.ticking {unsafe{let _=KillTimer(self.hwnd,TIMER_LIGHT);}}
         self.light=BarLight::default();
     }
 
-    // A short-lived strip cache avoids relayout, font rasterization and shadow blur per move.
-    fn paint_light(&mut self) {
+    /// 只在首次进入或整个底图变化时提交整条菜单，移动时沿用静态图层。
+    fn paint_light(&mut self, full: bool) {
         let Some((x,w))=self.light_slot(self.hover).filter(|_|!self.hidden && self.open.is_none()) else{
             self.end_light();return
         };
+        let previous = self.light.capsule;
+        let (u, v) = self.light.advance((x, w), Instant::now(), self.reduce_motion);
         let Some((sf,bg))=self.surface.as_mut().zip(self.light.base.as_ref()) else{
             self.end_light();self.dirty=true;return
         };
-        let (a,b)=self.light.capsule.unwrap_or((x,w));
-        let snap=self.reduce_motion || (x-a).abs()>150. || !self.light.ticking || (x-a).abs()+(w-b).abs()<0.42;
-        let (u,v)=if snap {(x,w)}else{(a+(x-a)*0.47,b+(w-b)*0.47)};
-        self.light.capsule=Some((u,v));
-        if snap && self.light.ticking {
-            unsafe{let _=KillTimer(self.hwnd,TIMER_LIGHT);}
-            self.light.ticking=false;
-        }
-        sf.bytes().copy_from_slice(bg.data());
         let d=self.dpi as f32;
+        let dirty = light_bounds(previous.unwrap_or((u,v)), (u,v), d, sf.w, sf.h);
+        let full = full || previous.is_none() || dirty.left >= dirty.right;
+        if full {
+            sf.bytes().copy_from_slice(bg.data());
+        } else {
+            let width = sf.w;
+            copy_strip(sf.bytes(), bg.data(), width, dirty);
+        }
         let tf=Transform::from_scale(d,d);
         let cut=if self.light.down {2.}else{0.};
         let rect=(u+cut,2.+cut*0.5,v-cut*2.,H as f32-4.-cut);
@@ -1623,7 +2146,10 @@ impl MenuBar {
             gfx::glass_light(&mut pm,tf,rect,13.,self.light.pointer,58.,
                 (220,237,255,if self.light.down{82}else{44}),168);
         }
-        sf.present(self.hwnd,0,0);
+        let ok=(!full && sf.present_dirty(self.hwnd,dirty))||sf.try_present_alpha(self.hwnd,0,0,255);
+        if full && self.island.visual_span().is_some(){
+            island::metrics::present(island::metrics::Lane::Strip,ok,self.island.transitioning());
+        }
     }
 
     pub fn render(&mut self) {
@@ -1631,16 +2157,45 @@ impl MenuBar {
             return;
         }
         self.dirty = false;
+        self.solid_ink = None;
         self.layout();
+        self.present_bar();
+    }
+
+    fn present_bar(&mut self) {
         let (w, h) = (self.px(self.screen_w).max(1) as u32, self.px(H).max(1) as u32);
         if self.surface.as_ref().is_none_or(|s| s.w != w || s.h != h) {
             self.surface = Surface::new(w, h);
         }
+        let pm=self.render_pixels(w,h);
+        if self.open.is_none() && self.light_slot(self.hover).is_some() && self.surface.is_some() {
+            self.light.base=Some(pm);
+            self.paint_light(true);
+            return
+        }
+        self.end_light();
+        if let Some(sf) = self.surface.as_mut() {
+            sf.bytes().copy_from_slice(pm.data());
+            let ok=sf.try_present_alpha(self.hwnd,0,0,255);
+            if self.island.visual_span().is_some(){
+                island::metrics::present(island::metrics::Lane::Strip,ok,self.island.transitioning());
+            }else{
+                island::metrics::idle(island::metrics::Lane::Strip);
+            }
+        }
+    }
+
+    /// 分离像素合成与提交。测试可在没有桌面窗口、网络和通知权限时检查实际绘制路径。
+    fn render_pixels(&mut self,w:u32,h:u32)->Pixmap {
         let dpi = self.dpi as f32;
         // the content colour: white over the wallpaper, or the opposite of the solid colour once it is mostly solid;
         // always white on the dark strip over a full-screen app
         let text_dark = !self.over_app && if self.solid_mix >= 0.5 { !self.solid_dark } else { self.dark_text };
         let mut pm = Pixmap::new(w, h).unwrap();
+        if self.standalone() {
+            self.compose_island(&mut pm, false);
+            return pm;
+        }
         // macOS 26: no bar at all, the content sits on the wallpaper. The bar's own pixels stay at alpha 1 so
         // the whole strip still takes clicks; hover / open highlights go on that layer, under the content.
         if self.over_app {
@@ -1657,27 +2212,35 @@ impl MenuBar {
                 pm.fill(Color::from_rgba8(v, v, v, (self.solid_mix * 255.0).round().max(1.0) as u8));
             }
         }
-        let mut content = Pixmap::new(w, h).unwrap();
-        for (i, s) in self.slots.iter().enumerate() {
-            let lit = if self.open == Some(i) { 0x52 } else { 0 };
-            if lit > 0 {
-                if let Some(p) = gfx::rrect(s.x as f32 * dpi, 2.0 * dpi, s.w as f32 * dpi, (H as f32 - 4.0) * dpi, 13.0 * dpi) {
-                    let mut paint = Paint::default();
-                    if text_dark {
-                        paint.set_color_rgba8(0, 0, 0, lit / 2);
-                    } else {
-                        paint.set_color_rgba8(255, 255, 255, lit);
-                    }
-                    paint.anti_alias = true;
-                    pm.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
-                }
+        if let Some(s) = self.open.and_then(|i| self.slots.get(i)) {
+            if let Some(p) = gfx::rrect(s.x as f32 * dpi, 2.0 * dpi, s.w as f32 * dpi, (H as f32 - 4.0) * dpi, 13.0 * dpi) {
+                let mut paint = Paint::default();
+                paint.set_color(if text_dark {Color::from_rgba8(0,0,0,0x29)} else {Color::from_rgba8(255,255,255,0x52)});
+                paint.anti_alias = true;
+                pm.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
             }
+        }
+        let ink = self.solid_ink.take().filter(|cache| cache.dark == text_dark
+            && cache.content.width() == w && cache.content.height() == h)
+            .unwrap_or_else(|| self.draw_ink(w, h, text_dark));
+        if let Some(shadow) = &ink.shadow {
+            pm.draw_pixmap(0, (0.5 * dpi).round() as i32, shadow.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        }
+        pm.draw_pixmap(0, 0, ink.content.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+        if self.solid_last.is_some() { self.solid_ink = Some(ink); }
+        self.compose_island(&mut pm,text_dark);
+        pm
+    }
+
+    fn draw_ink(&self, w: u32, h: u32, text_dark: bool) -> BarInk {
+        let dpi = self.dpi as f32;
+        let mut content = Pixmap::new(w, h).unwrap();
+        for s in &self.slots {
             let cx = (s.x + PAD_X) as f32 * dpi; // content left
             let mid = H as f32 / 2.0 * dpi;
             match s.item {
                 Item::Logo => {
-                    draw_logo(&mut content, cx, mid, dpi);
-
+                    draw_logo(&mut content, cx, mid, dpi, WINDOWS_LOGO.load(std::sync::atomic::Ordering::Relaxed));
                 }
                 Item::App => self.draw_text(&mut content, self.display_app_name(), self.font(600), cx, mid),
                 Item::Menu(m) => self.draw_text(&mut content, bar_caption(m), self.font(500), cx, mid),
@@ -1736,7 +2299,7 @@ impl MenuBar {
                 Item::Clock => self.draw_text(&mut content, &self.clock, self.font(500), cx, mid),
             }
         }
-        if text_dark {
+        let shadow = if text_dark {
             // bright wallpaper: the white glyphs turn black (coloured ones, like a charging battery, stay)
             for px in content.pixels_mut() {
                 let (r, g, b) = (px.red(), px.green(), px.blue());
@@ -1744,6 +2307,7 @@ impl MenuBar {
                     *px = tiny_skia::PremultipliedColorU8::from_rgba(0, 0, 0, px.alpha()).unwrap();
                 }
             }
+            None
         } else {
             // dark wallpaper: white content with a soft shadow, like macOS
             let mut shadow = content.clone();
@@ -1751,20 +2315,38 @@ impl MenuBar {
                 *px = tiny_skia::PremultipliedColorU8::from_rgba(0, 0, 0, (px.alpha() as u16 * 110 / 255) as u8).unwrap();
             }
             gfx::blur(&mut shadow, 2.0 * dpi);
-            pm.draw_pixmap(0, (0.5 * dpi).round() as i32, shadow.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+            Some(shadow)
+        };
+        BarInk { dark: text_dark, content, shadow }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn motion_background(width:f64,dpi:f64)->(Pixmap,strip::Space){
+        let mut bar=Self::with_status(HWND::default(),true,true,true,(width,1040.,dpi),Some((100,true,true)),Net::Wifi(4));
+        bar.app_name="ChatGPT".into();
+        bar.profile=AppMenu::Generic;
+        bar.clock="12月27日 周日  10:37".into();
+        bar.layout();
+        (bar.render_pixels((width*dpi).round() as u32,(H*dpi).round()as u32),bar.island_space())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn island_preview(data:strip::Summary,dpi:f64,width:f64,app:&str,light:bool)->(Pixmap,Option<RECT>){
+        let mut bar=Self::with_status(HWND::default(),true,true,true,(width,1040.,dpi),Some((100,true,true)),Net::Wifi(4));
+        bar.app_name=app.into();
+        bar.profile=AppMenu::detect(app);
+        bar.clock = format!("12月26日 周六  {}", data.compact.clock);
+        bar.dark_text=light;
+        bar.reduce_motion=true;
+        bar.island.update(Some(data));
+        bar.layout();
+        let pm=bar.render_pixels((width*dpi).round() as u32,(H*dpi).round() as u32);
+        let bounds=bar.island.zone();
+        if let Some(r)=bounds {
+            assert!(bar.slot_at(r.left).is_none()&&bar.slot_at(r.right-1).is_none());
+            assert!(bar.island.hit((r.left+r.right)/2));
         }
-        pm.draw_pixmap(0, 0, content.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
-        if self.open.is_none() && self.light_slot(self.hover).is_some() && self.surface.is_some() {
-            self.light.base=Some(pm);
-            self.paint_light();
-            return
-        }
-        if let Some(sf) = self.surface.as_mut() {
-            // replace, not blend: the surface still holds the last frame
-            let copy = PixmapPaint { blend_mode: tiny_skia::BlendMode::Source, ..Default::default() };
-            sf.pixmap().draw_pixmap(0, 0, pm.as_ref(), &copy, Transform::identity(), None);
-            sf.present(self.hwnd, 0, 0);
-        }
+        (pm,bounds)
     }
 
     /// Look at the wallpaper's top strip: bright means black content, as macOS does.
@@ -2022,16 +2604,19 @@ unsafe fn covers(h: HWND, m: RECT, bar_px: i32, primary: windows::Win32::Graphic
 }
 
 pub static WINDOWS_LOGO:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
-fn draw_logo(pm: &mut Pixmap, x: f32, mid: f32, dpi: f32) {
+fn draw_logo(pm: &mut Pixmap, x: f32, mid: f32, dpi: f32, windows: bool) {
     let mut p = PathBuilder::new();
-    if WINDOWS_LOGO.load(std::sync::atomic::Ordering::Relaxed){
+    if windows {
         let mut ink=tiny_skia::Paint::default();
         ink.set_color_rgba8(255,255,255,250);
         let gap=dpi.max(1.).round();
         let side=(7.*dpi).round();
-        for col in [x.round()-side-gap/2., x.round()+gap/2.] {
-            for row in [mid.round()-side-gap/2.,mid.round()+gap/2.] {
-                if let Some(r)=tiny_skia::Rect::from_xywh(col.round(),row.round(),side,side){
+        let half = side + gap / 2.0;
+        let left = (x + LOGO_WIDTH as f32 * dpi / 2.0 - half).round();
+        let top = (mid - half).round();
+        for col in [left, left + side + gap] {
+            for row in [top, top + side + gap] {
+                if let Some(r)=tiny_skia::Rect::from_xywh(col,row,side,side){
                     pm.fill_rect(r,&ink,tiny_skia::Transform::identity(),None);
                 }
             }
@@ -2078,6 +2663,10 @@ pub(crate) fn draw_cc(pm: &mut Pixmap, x: f32, mid: f32, dpi: f32) {
 
 /// Wi-Fi as a dot and two arcs (macOS style); missing bars dimmed.
 pub fn draw_wifi(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, bars: u8, off: bool) {
+    draw_wifi_layer(&mut pm.as_mut(), x, y, w, h, bars, off);
+}
+
+pub(crate) fn draw_wifi_layer(pm: &mut tiny_skia::PixmapMut<'_>, x: f32, y: f32, w: f32, h: f32, bars: u8, off: bool) {
     let (cx, cy) = (x + w / 2.0, y + h * 0.95);
     let width = (h * 0.14).max(1.2);
     let stroke = Stroke { width, line_cap: LineCap::Round, ..Default::default() };
@@ -2174,6 +2763,10 @@ pub(crate) fn draw_wired(pm:&mut Pixmap,x:f32,mid:f32,dpi:f32) {
 
 /// macOS battery: outline, fill by charge, terminal nub, bolt while plugged in.
 pub fn draw_battery(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, pct: u8, plugged: bool, charging: bool) {
+    draw_battery_layer(&mut pm.as_mut(), x, y, w, h, pct, plugged, charging);
+}
+
+pub(crate) fn draw_battery_layer(pm: &mut tiny_skia::PixmapMut<'_>, x: f32, y: f32, w: f32, h: f32, pct: u8, plugged: bool, charging: bool) {
     let nub_w = (w * 0.07).max(1.5);
     let body_w = w - nub_w - w * 0.03;
     let stroke = (h * 0.10).max(1.0);
@@ -2224,6 +2817,29 @@ pub fn draw_battery(pm: &mut Pixmap, x: f32, y: f32, w: f32, h: f32, pct: u8, pl
             let s = Stroke { width: (h * 0.14).max(1.2), line_join: tiny_skia::LineJoin::Round, ..Default::default() };
             pm.stroke_path(&p, &rim, &s, Transform::identity(), None);
             pm.fill_path(&p, &white(255), FillRule::Winding, Transform::identity(), None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod logo_tests {
+    use super::*;
+
+    #[test]
+    fn windows_logo_is_centered_in_highlight() {
+        for dpi in [1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0] {
+            let mut pm = Pixmap::new(160, 100).unwrap();
+            let slot = SIDE + GAP;
+            let mid = H as f32 * dpi / 2.0;
+            draw_logo(&mut pm, (slot + PAD_X) as f32 * dpi, mid, dpi, true);
+            let center = (slot + PAD_X + LOGO_WIDTH / 2.0) as f32 * dpi;
+            let pixels = pm.pixels();
+            let first = pixels.iter().position(|p| p.alpha() > 0).unwrap();
+            let last = pixels.iter().rposition(|p| p.alpha() > 0).unwrap();
+            let stride = pm.width() as usize;
+            let x = (first % stride + last % stride + 1) as f32 / 2.0;
+            let y = (first / stride + last / stride + 1) as f32 / 2.0;
+            assert!((x - center).abs() <= 0.5 && (y - mid).abs() <= 0.5, "dpi={dpi}");
         }
     }
 }

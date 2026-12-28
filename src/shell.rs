@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
+use std::time::Instant;
 
 use tiny_skia::{IntSize, Pixmap};
 use windows::core::{Interface, BSTR, PCWSTR, PWSTR};
@@ -17,7 +18,7 @@ use windows::Win32::System::Threading::{
     GetCurrentProcessId, GetCurrentThreadId, OpenProcess, QueryFullProcessImageNameW, AttachThreadInput,
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT};
+use windows::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, SendInput, INPUT};
 use windows::Win32::UI::Shell::PropertiesSystem::{
     IPropertyStore, SHGetPropertyStoreForWindow, SHGetPropertyStoreFromParsingName, GPS_DEFAULT, PROPERTYKEY,
 };
@@ -128,15 +129,17 @@ pub fn shortcut_identity(parsing: &str) -> Option<(Option<String>, String)> {
     }
 }
 
+fn window_store(h: HWND) -> Option<IPropertyStore> {
+    unsafe { SHGetPropertyStoreForWindow::<_, IPropertyStore>(h).ok() }
+}
+
 pub fn window_identity(h: HWND) -> (Option<String>, Option<String>) {
-    unsafe {
-        let Ok(ps) = SHGetPropertyStoreForWindow::<_, IPropertyStore>(h) else { return (None, None) };
-        (read_string(&ps, &PKEY_AppUserModel_ID), read_string(&ps, &PKEY_AppUserModel_RelaunchCommand))
-    }
+    let Some(ps) = window_store(h) else { return (None, None) };
+    (read_string(&ps, &PKEY_AppUserModel_ID), read_string(&ps, &PKEY_AppUserModel_RelaunchCommand))
 }
 
 pub fn window_aumid(h: HWND) -> Option<String> {
-    window_identity(h).0
+    read_string(&window_store(h)?, &PKEY_AppUserModel_ID)
 }
 
 pub fn display_name(parsing: &str) -> Option<String> {
@@ -307,11 +310,33 @@ pub struct AppWindow {
     pub title: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WindowDetails {
+    Overview,
+    Switcher,
+    Full,
+}
+
+struct CachedIdentity {
+    first: Instant,
+    checked: Instant,
+    seen: bool,
+    aumid: Option<String>,
+    relaunch: Option<String>,
+    with_relaunch: bool,
+}
+
+impl CachedIdentity {
+    fn values(&self, with_relaunch: bool) -> (Option<String>, Option<String>) {
+        (self.aumid.clone(), if with_relaunch { self.relaunch.clone() } else { None })
+    }
+}
+
 #[derive(Default)]
 pub struct Shell {
     procs: HashMap<u32, (Option<String>, Option<String>)>,
-    /// window_identity per window: (first seen, last asked, AUMID, relaunch command)
-    idents: HashMap<isize, (std::time::Instant, std::time::Instant, Option<String>, Option<String>)>,
+    // A recycled HWND can belong to a different application between two scans.
+    idents: HashMap<(isize, u32), CachedIdentity>,
 }
 
 impl Shell {
@@ -341,19 +366,23 @@ impl Shell {
 
     /// Top-level windows that would get a taskbar button, in z-order (front first).
     pub fn app_windows(&mut self) -> Vec<AppWindow> {
-        self.collect_windows(true,false)
+        self.collect_windows(WindowDetails::Full, false)
+    }
+
+    /// Same order and app identity, without the relaunch command and profile used by Dock.
+    pub fn switcher_windows(&mut self) -> Vec<AppWindow> {
+        self.collect_windows(WindowDetails::Switcher, false)
     }
 
     pub fn overview_windows(all_spaces:bool) -> Vec<AppWindow> {
-        Self::default().collect_windows(false,all_spaces)
+        Self::default().collect_windows(WindowDetails::Overview, all_spaces)
     }
 
-    fn collect_windows(&mut self, identity: bool, all_spaces:bool) -> Vec<AppWindow> {
+    fn collect_windows(&mut self, details: WindowDetails, all_spaces:bool) -> Vec<AppWindow> {
         if self.procs.len() > 400 {
             self.procs.clear();
         }
-        let now = std::time::Instant::now();
-        let mut seen: Vec<isize> = Vec::new();
+        let now = Instant::now();
         let mut all: Vec<HWND> = Vec::new();
         unsafe extern "system" fn collect(h: HWND, l: LPARAM) -> windows::Win32::Foundation::BOOL {
             (*(l.0 as *mut Vec<HWND>)).push(h);
@@ -372,12 +401,18 @@ impl Shell {
                 }
                 let ex = GetWindowLongPtrW(h, GWL_EXSTYLE) as u32;
                 let app_win = ex & WS_EX_APPWINDOW.0 != 0;
-                let owned = GetWindow(h, GW_OWNER).map(|o| !o.is_invalid()).unwrap_or(false);
-                if !app_win && (ex & WS_EX_TOOLWINDOW.0 != 0 || owned) {
+                if !app_win && (ex & WS_EX_TOOLWINDOW.0 != 0 || GetWindow(h, GW_OWNER).is_ok_and(|o| !o.is_invalid())) {
                     continue;
                 }
                 let mut cloaked = 0u32;
                 if DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut c_void, 4).is_ok() && cloaked != 0 && !(all_spaces && cloaked==2) {
+                    continue;
+                }
+                // GetWindowTextW can send WM_GETTEXT to a different thread
+                // in this process. Our own windows never belong in this list.
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(h, Some(&mut pid));
+                if pid == 0 || pid == me {
                     continue;
                 }
                 let mut tb = [0u16; 512];
@@ -391,12 +426,7 @@ impl Shell {
                 if matches!(class.as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Windows.UI.Core.CoreWindow") {
                     continue;
                 }
-                let mut pid = 0u32;
-                GetWindowThreadProcessId(h, Some(&mut pid));
-                if pid == me {
-                    continue;
-                }
-                if !identity {
+                if details == WindowDetails::Overview {
                     out.push(AppWindow { hwnd:h, pid,title,exe:None,aumid:None,window_aumid:None,
                         profile_directory:None,relaunch:None });
                     continue;
@@ -404,8 +434,10 @@ impl Shell {
                 let (mut exe, paumid) = self.process_info(pid);
                 if exe.as_deref().is_some_and(crate::apps::dock_test_binary) {continue;}
                 let frame = class == "ApplicationFrameWindow";
-                let (waumid, window_relaunch) = self.identity(h, now);
-                seen.push(h.0 as isize);
+                let (waumid, window_relaunch) = self.identity((h.0 as isize, pid), now, details, |with_relaunch| {
+                    if IsHungAppWindow(h).as_bool() { return None; }
+                    Some(if with_relaunch { window_identity(h) } else { (window_aumid(h), None) })
+                });
                 let mut aumid = waumid.clone().or(paumid);
                 if frame {
                     // the real app lives in a child CoreWindow owned by another process
@@ -434,27 +466,36 @@ impl Shell {
                 out.push(AppWindow { hwnd: h, pid, exe, aumid, window_aumid: waumid, profile_directory, relaunch: window_relaunch, title });
             }
         }
-        self.idents.retain(|k, _| seen.contains(k));
+        // One pass over the cache, without searching the full Z-order list for every entry.
+        self.idents.retain(|_, entry| std::mem::take(&mut entry.seen));
         out
     }
 
-    /// window_identity, asked again only every few seconds once the window has settled (an app such as Chrome sets
-    /// its per-profile AUMID just after the window appears) and never while the window's app is hung, since the
-    /// lookup runs on the UI thread at every dock refresh.
-    fn identity(&mut self, h: HWND, now: std::time::Instant) -> (Option<String>, Option<String>) {
-        let key = h.0 as isize;
-        if let Some(e) = self.idents.get(&key) {
-            let young = now.duration_since(e.0).as_secs_f64() < 6.0;
-            let fresh = now.duration_since(e.1).as_secs_f64() < 5.0;
-            if (!young && fresh) || unsafe { IsHungAppWindow(h) }.as_bool() {
-                return (e.2.clone(), e.3.clone());
+    /// A new window may acquire its per-profile AUMID shortly after opening.
+    /// Keep checking until it settles, then reuse its values between refreshes.
+    fn identity(
+        &mut self, key: (isize, u32), now: Instant, details: WindowDetails,
+        read: impl FnOnce(bool) -> Option<(Option<String>, Option<String>)>,
+    ) -> (Option<String>, Option<String>) {
+        let with_relaunch = details == WindowDetails::Full;
+        let first = if let Some(entry) = self.idents.get_mut(&key) {
+            entry.seen = true;
+            let settled = now.duration_since(entry.first).as_secs() >= 6;
+            let fresh = now.duration_since(entry.checked).as_secs() < 5;
+            if settled && fresh && (!with_relaunch || entry.with_relaunch) {
+                return entry.values(with_relaunch);
             }
-        } else if unsafe { IsHungAppWindow(h) }.as_bool() {
-            return (None, None);
-        }
-        let (aumid, relaunch) = window_identity(h);
-        let first = self.idents.get(&key).map_or(now, |e| e.0);
-        self.idents.insert(key, (first, now, aumid.clone(), relaunch.clone()));
+            entry.first
+        } else {
+            now
+        };
+        let Some((aumid, relaunch)) = read(with_relaunch) else {
+            // Never wait on an unresponsive app. Only reuse this window owner's values.
+            return self.idents.get(&key).map_or((None, None), |entry| entry.values(with_relaunch));
+        };
+        self.idents.insert(key, CachedIdentity {
+            first, checked: now, seen: true, aumid: aumid.clone(), relaunch: relaunch.clone(), with_relaunch,
+        });
         (aumid, relaunch)
     }
 }
@@ -550,13 +591,19 @@ pub(crate) fn take_restore_counts() -> (usize,usize) {
 /// medium-integrity dock from it, but WM_SYSCOMMAND passes through, so that is the fallback.
 pub fn restore(h: HWND) {
     #[cfg(test)]
-    RESTORE_COUNTS.update(|(calls, commands)| (calls + 1, commands));
+    {
+        let (calls, commands) = RESTORE_COUNTS.get();
+        RESTORE_COUNTS.set((calls + 1, commands));
+    }
     unsafe {
         if !IsIconic(h).as_bool() {
             return;
         }
         #[cfg(test)]
-        RESTORE_COUNTS.update(|(calls, commands)| (calls, commands + 1));
+        {
+            let (calls, commands) = RESTORE_COUNTS.get();
+            RESTORE_COUNTS.set((calls, commands + 1));
+        }
         let mut wp=WINDOWPLACEMENT{ length:std::mem::size_of::<WINDOWPLACEMENT>() as u32,..Default::default() };
         let maximize=GetWindowPlacement(h,&mut wp).is_ok() && wp.flags.0 & WPF_RESTORETOMAXIMIZED.0 != 0;
         if !ShowWindowAsync(h, if maximize {SW_SHOWMAXIMIZED} else {SW_RESTORE}).as_bool() {
@@ -805,36 +852,134 @@ pub fn activate(h: HWND) {
     focus_window(h);
 }
 
-// Stage Manager already queued restoration with the saved placement.
-pub fn focus_window(h: HWND) {
+/// A preview or a Dock item may outlive the window it represents.
+pub(crate) fn dock_target(h: HWND, pid: u32) -> bool {
+    pid != 0 && window_pid(h) == pid && unsafe { IsWindowVisible(h).as_bool() }
+}
+
+pub(crate) fn visible_target(h: HWND, pid: u32) -> bool {
+    dock_target(h, pid) && !unsafe { IsIconic(h).as_bool() }
+}
+
+/// A disabled owner cannot take keyboard focus while its modal dialog is open.
+/// Never redirect to an unrelated popup or a hidden tool window.
+fn enabled_target(owner: HWND, pid: u32) -> HWND {
     unsafe {
-        if SetForegroundWindow(h).as_bool() {
-            raise(h);
-            return;
+        if IsWindowEnabled(owner).as_bool() { return owner; }
+        let popup = GetWindow(owner, GW_ENABLEDPOPUP).unwrap_or_default();
+        if popup != owner && visible_target(popup, pid) && IsWindowEnabled(popup).as_bool()
+            && GetWindowLongPtrW(popup, GWL_EXSTYLE) & WS_EX_NOACTIVATE.0 as isize == 0 {
+            return popup;
         }
+        owner
+    }
+}
+
+/// A successful foreground request can still be in the destination thread's
+/// queue. Posting a second Z-order request to an ordinary window races it.
+fn needs_raise(accepted: bool, foreground: bool, topmost_or_owned: bool) -> bool {
+    !foreground && (!accepted || topmost_or_owned)
+}
+
+pub(crate) fn activate_visible(h: HWND, pid: u32) {
+    if !visible_target(h, pid) { return; }
+    let target = enabled_target(h, pid);
+    unsafe {
+        if GetForegroundWindow() == target { return; }
+        let accepted = request_foreground(target);
+        if GetForegroundWindow() == target || !visible_target(target, pid) { return; }
+        let special = target != h || GetWindowLongPtrW(target, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize != 0
+            || GetWindow(target, GW_OWNER).is_ok_and(|owner| !owner.is_invalid());
+        if needs_raise(accepted, GetForegroundWindow() == target, special) {
+            raise(target);
+        }
+    }
+}
+
+// Stage Manager already queued restoration with the saved placement. Restores
+// and explicit group stacking keep the original final raise.
+pub fn focus_window(h: HWND) {
+    request_foreground(h);
+    raise(h);
+}
+
+fn request_foreground(h: HWND) -> bool {
+    unsafe {
+        if SetForegroundWindow(h).as_bool() || GetForegroundWindow() == h { return true; }
         // an empty input makes us the last input again, which is what SetForegroundWindow checks
         SendInput(&[INPUT::default()], size_of::<INPUT>() as i32);
-        if SetForegroundWindow(h).as_bool() {
-            raise(h);
-            return;
-        }
+        if SetForegroundWindow(h).as_bool() || GetForegroundWindow() == h { return true; }
         // sharing input with a hung foreground app would hang us with it
         let fg = GetForegroundWindow();
-        if IsHungAppWindow(fg).as_bool() {
-            raise(h);
-            return;
-        }
+        if IsHungAppWindow(fg).as_bool() { return false; }
         let fg_thread = GetWindowThreadProcessId(fg, None);
         let me = GetCurrentThreadId();
-        let _ = AttachThreadInput(me, fg_thread, true);
-        let _ = SetForegroundWindow(h);
-        raise(h);
-        let _ = AttachThreadInput(me, fg_thread, false);
+        let attached = fg_thread != 0 && me != fg_thread && AttachThreadInput(me, fg_thread, true).as_bool();
+        let accepted = SetForegroundWindow(h).as_bool();
+        if attached { let _ = AttachThreadInput(me, fg_thread, false); }
+        accepted
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::{Shell, WindowDetails};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn visible_activation_does_not_reorder_a_successful_selection() {
+        for accepted in [true, false] {
+            for special in [true, false] {
+                assert!(!super::needs_raise(accepted, true, special));
+            }
+        }
+        assert!(!super::needs_raise(true, false, false));
+        assert!(super::needs_raise(false, false, false));
+        assert!(super::needs_raise(true, false, true));
+        assert!(super::needs_raise(false, false, true));
+    }
+
+    #[test]
+    fn switcher_skips_relaunch_without_poisoning_dock_identity() {
+        let mut shell = Shell::default();
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let key = (17, 73);
+        let mut reads = 0;
+        let mut read = |with_relaunch: bool| {
+            reads += 1;
+            Some((Some("app".into()), with_relaunch.then(|| "launch".into())))
+        };
+        for second in [0, 4, 6, 7] {
+            let result = shell.identity(key, at(second), WindowDetails::Switcher, &mut read);
+            assert_eq!(result, (Some("app".into()), None));
+        }
+        // A settled switcher entry still needs the full lookup on the first Dock scan.
+        let full = shell.identity(key, at(7), WindowDetails::Full, &mut read);
+        assert_eq!(full, (Some("app".into()), Some("launch".into())));
+        for _ in 0..100 {
+            let result = shell.identity(key, at(8), WindowDetails::Switcher, &mut read);
+            assert_eq!(result.1, None);
+        }
+        assert_eq!(reads, 3);
+    }
+
+    #[test]
+    fn reused_window_handle_does_not_inherit_another_process_identity() {
+        let mut shell = Shell::default();
+        let start = Instant::now();
+        let id = (12, 7);
+        for second in [0, 4] {
+            shell.identity(id, start + Duration::from_secs(second), WindowDetails::Full,
+                |_| Some((Some("old".into()), None)));
+        }
+        let later = start + Duration::from_secs(7);
+        let reused = shell.identity((12, 8), later, WindowDetails::Switcher, |_| None);
+        assert_eq!(reused, (None, None));
+        let original = shell.identity(id, later, WindowDetails::Switcher, |_| panic!("fresh cache"));
+        assert_eq!(original.0.as_deref(), Some("old"));
+    }
+
     #[test]
     #[ignore = "requires MyTerm installed"]
     fn myterm_dock_icon() {

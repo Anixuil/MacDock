@@ -8,7 +8,7 @@ use std::time::Instant;
 
 use crate::flyout::{white, Cmd, Content, Ui, ACCENT, MARGIN};
 use crate::i18n::t;
-use crate::launchpad::{ease_out, refresh, App, BLINK_MS, CATALOG, NOTIFY, RESULTS_IN_MS};
+use crate::launchpad::{ease_out, refresh, App, Approach, BLINK_MS, CATALOG, NOTIFY, RESULTS_IN, RESULTS_IN_MS, SEARCH_FOCUS, TOUCH_END};
 
 /// Stable keys for saved choices. Display order and matching priority are independent.
 const CATS: [(&str, &[&str]); 15] = [
@@ -301,7 +301,7 @@ const DIVIDER_H: f32 = 13.0;
 /// a mouse wheel notch scrolls this far; touchpad units move the list this many DIPs each
 const NOTCH: f32 = CELL_H;
 const TOUCH: f32 = 0.55;
-const TOUCH_END_MS: u128 = 90;
+const SCROLL: Approach = Approach { rate: 15., tolerance: 0.3 };
 
 const ID_SEARCH: u32 = 1;
 const ID_MORE: u32 = 2;
@@ -502,10 +502,10 @@ impl Apps {
     fn changed_now(&mut self) {
         self.target = 0.0;
         self.scroll = 0.0;
+        self.touch = None;
+        self.last_tick = Some(Instant::now());
         self.sel = 0;
-        if self.motion {
-            self.changed = Some(Instant::now());
-        }
+        self.changed = self.last_tick.filter(|_| self.motion);
     }
 
     fn set_query(&mut self, q: String) {
@@ -555,10 +555,15 @@ impl Apps {
         // keep it in view
         let (_, y) = self.cell_xy(self.sel, self.width - 2.0 * PAD.0);
         let view = self.height - GRID_Y;
+        let previous = self.target;
         if y < self.target {
             self.target = (y - 4.0).max(0.0);
         } else if y + CELL_H > self.target + view {
             self.target = (y + CELL_H - view + 8.0).min(self.max_scroll);
+        }
+        if self.target != previous {
+            self.touch = None;
+            self.last_tick = Some(Instant::now());
         }
         if !self.motion {
             self.scroll = self.target;
@@ -720,8 +725,12 @@ impl Apps {
     }
 
     fn scroll_by(&mut self, d: f32, touch: bool) {
+        let now = Instant::now();
+        if (self.scroll - self.target).abs() <= SCROLL.tolerance {
+            self.last_tick = Some(now);
+        }
         if touch {
-            self.touch = Some(Instant::now());
+            self.touch = Some(now);
             // past the ends it gives, like a rubber band, and springs back when the fingers lift
             let over = self.scroll - self.scroll.clamp(0.0, self.max_scroll);
             let k = if over * d > 0.0 { 0.42 / (1.0 + over.abs() / 36.0) } else { 1.0 };
@@ -733,7 +742,23 @@ impl Apps {
                 self.scroll = self.target;
             }
         }
-        self.last_tick = None;
+    }
+
+    /// 手势结束后才从当前滚动位置回弹，轮询主题和后台图标的时间不参与惯性计算。
+    fn animate_at(&mut self, now: Instant) {
+        let previous = self.last_tick.replace(now).unwrap_or(now);
+        let mut elapsed = now.saturating_duration_since(previous);
+        let goal = if self.focus { 1. } else { 0. };
+        self.focus_t = SEARCH_FOCUS.at(self.focus_t, goal, elapsed, self.motion);
+        if self.changed.is_some_and(|start| now >= start + RESULTS_IN) { self.changed = None; }
+        if let Some(at) = self.touch {
+            let release = at + TOUCH_END;
+            if now < release { return; }
+            self.touch = None;
+            self.target = self.scroll.clamp(0., self.max_scroll);
+            elapsed = now.saturating_duration_since(release);
+        }
+        self.scroll = SCROLL.at(self.scroll, self.target, elapsed, self.motion);
     }
 }
 
@@ -760,9 +785,16 @@ impl Content for Apps {
 
     fn animating(&self) -> bool {
         self.touch.is_some()
-            || (self.scroll - self.target).abs() > 0.3
-            || (self.focus_t - if self.focus { 1.0 } else { 0.0 }).abs() > 0.001
+            || (self.scroll - self.target).abs() > SCROLL.tolerance
+            || (self.focus_t - if self.focus { 1.0 } else { 0.0 }).abs() > SEARCH_FOCUS.tolerance
             || self.changed.is_some()
+    }
+
+    fn animation_deadline(&self) -> Option<Instant> {
+        let scroll = self.touch.map(|at| at + TOUCH_END)
+            .or_else(|| SCROLL.deadline(self.last_tick, self.scroll, self.target));
+        let focus = SEARCH_FOCUS.deadline(self.last_tick, self.focus_t, self.focus as u8 as f32);
+        [scroll, focus, self.changed.map(|start| start + RESULTS_IN)].into_iter().flatten().min()
     }
 
     fn period_ms(&self) -> u32 {
@@ -775,24 +807,11 @@ impl Content for Apps {
             self.dark = crate::sysctl::dark();
             self.theme_checked = now;
         }
-        let dt = self.last_tick.map_or(0.016, |t| (now - t).as_secs_f32()).min(0.05);
-        self.last_tick = Some(now);
-        let goal = if self.focus { 1.0 } else { 0.0 };
-        self.focus_t = if !self.motion || (self.focus_t - goal).abs() < 0.001 { goal } else { goal + (self.focus_t - goal) * (-dt * 16.0).exp() };
-        if self.changed.is_some_and(|c| c.elapsed().as_secs_f32() * 1000.0 > RESULTS_IN_MS) {
-            self.changed = None;
-        }
-        if self.touch.is_some_and(|t| t.elapsed().as_millis() > TOUCH_END_MS) {
-            self.touch = None;
-            self.target = self.scroll.clamp(0.0, self.max_scroll);
-        }
-        if self.touch.is_none() {
-            if (self.scroll - self.target).abs() <= 0.3 {
-                self.scroll = self.target;
-            } else {
-                self.scroll = self.target + (self.scroll - self.target) * (-dt * 15.0).exp();
-            }
-        }
+    }
+
+    /// 滚动和焦点变化独立推进，颜色查询只在原来的低频计时器上执行。
+    fn animation_frame(&mut self) {
+        self.animate_at(Instant::now());
     }
 
     fn opened(&mut self, hwnd: isize) {
@@ -1159,6 +1178,28 @@ mod tests {
         assert!(paper > ink + 100);
         let (paper, ink) = sample(&mut a, true);
         assert!(ink > paper + 100);
+    }
+
+    #[test]
+    fn scroll_and_touch_release_honor_elapsed_time() {
+        let mut apps = Apps::empty(Vec::new(), Vec::new(), true);
+        apps.max_scroll = 800.;
+        apps.scroll_by(440., false);
+        let start = apps.last_tick.unwrap();
+        let end = apps.animation_deadline().unwrap();
+        apps.animate_at(start + std::time::Duration::from_millis(200));
+        assert!((apps.scroll - 440. * (1. - (-3.0f32).exp())).abs() < 0.001);
+        apps.animate_at(end);
+        assert_eq!(apps.scroll, 440.);
+        assert!(apps.animation_deadline().is_none());
+        apps.scroll_by(1200., true);
+        let release = apps.touch.unwrap() + TOUCH_END;
+        assert_eq!(apps.animation_deadline(), Some(release));
+        apps.animate_at(release);
+        assert!(apps.scroll > apps.max_scroll && apps.touch.is_none());
+        apps.animate_at(apps.animation_deadline().unwrap());
+        assert_eq!(apps.scroll, apps.max_scroll);
+        assert!(!apps.animating());
     }
 
     #[test]

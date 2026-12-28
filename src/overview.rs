@@ -8,7 +8,9 @@ use windows::Win32::Foundation::{HWND,POINT,RECT,LPARAM,WPARAM,LRESULT};
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+const EXPANSION: Duration = Duration::from_millis(285);
 
 thread_local! {
     static VIEW: std::cell::RefCell<Option<View>> = const { std::cell::RefCell::new(None) };
@@ -37,10 +39,10 @@ fn opening_rect(a:RECT,b:RECT,progress:f32)->RECT{
 }
 impl Opening{
     fn step(&self)->bool{
-        let p=self.started.elapsed().as_secs_f32()/0.285;
+        let p=self.started.elapsed().as_secs_f32()/EXPANSION.as_secs_f32();
         let Some(t)=&self.thumb else{return false};
         unsafe{
-            if p>=1. || shell::window_pid(self.source)!=self.pid || IsIconic(self.source).as_bool()
+            if p>=1. || !crate::flyout::motion() || shell::window_pid(self.source)!=self.pid || IsIconic(self.source).as_bool()
                 || !IsWindowVisible(self.source).as_bool() || GetForegroundWindow()!=self.source{return false;}
             let opacity=(245.*(0.5+p*4.).min(1.)*((1.-p)*5.).min(1.)) as u8;
             let props=DWM_THUMBNAIL_PROPERTIES{dwFlags:13,rcDestination:opening_rect(self.from,self.to,p),opacity,fVisible:true.into(),..Default::default()};
@@ -49,6 +51,13 @@ impl Opening{
     }
 }
 pub fn opening()->bool{OPENING.with(|v|v.try_borrow().is_ok_and(|v|v.is_some()))}
+/// 源窗口换屏时采用它实际所在的屏幕。失焦和到期都不能等下一张低频动画帧。
+pub fn opening_due(frames: &mut crate::frame_pacing::Frames) -> bool {
+    OPENING.with(|cell| cell.borrow().as_ref().is_some_and(|o| {
+        !crate::flyout::motion() || unsafe { GetForegroundWindow() } != o.source
+            || frames.due_by(o.source, o.started + EXPANSION)
+    }))
+}
 pub fn opening_frame(cancel:bool){
     OPENING.with(|cell|{
         let old=cell.borrow_mut().take();
@@ -187,6 +196,21 @@ struct View {
 }
 #[derive(Clone,Copy)]
 enum Action { Remove(GUID,GUID), Dismiss, Space(usize), New, Scroll(i32), Pick(HWND,u32), Cancel, Keys(&'static [u8]), Page(i32) }
+
+/// 合成进度和消息等待共用同一时长，低帧率不延迟执行用户选中的窗口或桌面。
+fn transition_duration(exit: Option<Action>) -> Duration {
+    Duration::from_millis(match exit {
+        Some(Action::Space(_)) => 165,
+        Some(_) => 190,
+        None => 260,
+    })
+}
+
+fn transition_progress(elapsed: Duration, exit: Option<Action>, moving: bool) -> f32 {
+    if !moving { return 1.; }
+    (elapsed.as_secs_f32() / transition_duration(exit).as_secs_f32()).min(1.)
+}
+
 fn rect(x:i32,y:i32,w:i32,h:i32)->RECT { RECT{left:x,top:y,right:x+w,bottom:y+h} }
 fn width(r:RECT)->i32 { r.right-r.left }
 fn height(r:RECT)->i32 { r.bottom-r.top }
@@ -448,7 +472,7 @@ impl View {
             self.controls.extend([(rect(center-114*u,h-46*u,40*u,32*u),Action::Page(-1)),
                 (rect(center+74*u,h-46*u,40*u,32*u),Action::Page(1))]);
         }
-        self.draw();
+        self.compose(true);
     }
     fn zoom(&self)->Option<RECT> {
         if !self.preview {return None;}
@@ -457,6 +481,11 @@ impl View {
         Some(fit(rect(32*u,120*u,(width(self.screen)-64*u).max(1),(height(self.screen)-200*u).max(1)),width(r),height(r)))
     }
     fn draw(&mut self) {
+        self.compose(false);
+    }
+
+    /// 只在首次铺好背景或开始退出时启动时间线。滚动桌面选择栏时保留已提交的缩略图进度。
+    fn compose(&mut self, start_transition: bool) {
         let zoom=self.zoom();
         let (w,h,u)=(width(self.screen),height(self.screen),self.scale);
         let mut pm=self.surface.pixmap();
@@ -525,14 +554,19 @@ impl View {
             else {"拖到上方桌面或 ＋ 移动窗口     右键或空格预览     Enter 打开     Esc 返回".to_string()};
         label(&mut pm,&hint,w/2,h-30*u,13*u,w);
         self.surface.present(self.hwnd,self.screen.left,self.screen.top);
-        if self.moving {self.began=Instant::now();}
-        self.animate();
+        if start_transition && self.moving {self.began=Instant::now();}
+        if start_transition || !self.moving { self.animate(); }
     }
     fn animate(&mut self) {
         let leaving=self.exiting.is_some();
         let switching=matches!(self.exiting,Some(Action::Space(_)));
-        let duration=if switching {0.165} else if leaving {0.19} else {0.26};
-        let progress=if self.moving {(self.began.elapsed().as_secs_f32()/duration).min(1.)} else {1.};
+        let progress = transition_progress(self.began.elapsed(), self.exiting, self.moving && crate::flyout::motion());
+        if progress >= 1. && self.moving && !leaving {
+            // 最后一帧同时补齐边框、标题和缩略图，不在同一轮重复提交终点几何。
+            self.moving = false;
+            self.draw();
+            return;
+        }
         let t=crate::gfx::reveal(if leaving {1.-progress} else {progress});
         let lerp=|a:i32,b:i32| (a as f32+(b-a) as f32*t).round() as i32;
         let zoom=self.zoom();
@@ -550,17 +584,11 @@ impl View {
             let props=DWM_THUMBNAIL_PROPERTIES{dwFlags:1|4|8,rcDestination:dst,opacity:if switching {(255.*t) as u8}else{255},fVisible:visible.into(),..Default::default()};
             unsafe { let _=DwmUpdateThumbnailProperties(thumb.0,&props); }
         }
-        if progress>=1. && self.moving {
-            self.moving=false;
-            if !leaving {self.draw();}
-        }
+        if progress>=1. { self.moving=false; }
     }
     fn select(&mut self,i:usize) {
         if i==self.selected || i>=self.windows.len(){return;}
-        if self.moving {
-            self.moving=false;
-            unsafe { let _=KillTimer(self.hwnd,1); }
-        }
+        self.moving=false;
         self.selected=i;
         if self.page!=i/self.cap {self.page=i/self.cap; self.load();}
         else {self.draw();}
@@ -660,7 +688,7 @@ impl View {
                 } else if let Some(i)=card {
                     let idx=self.page*self.cap+i;
                     if msg==WM_LBUTTONDOWN {
-                        if self.moving { self.moving=false; unsafe{let _=KillTimer(self.hwnd,1);} self.draw(); }
+                        if self.moving && self.selected == idx { self.moving=false; self.draw(); }
                         self.failed=false;
                         self.select(idx);
                         self.drag=Some((i,x,y,false));
@@ -730,6 +758,10 @@ fn move_monitor(h:HWND,pid:u32,point:POINT,origin:RECT)->bool {
     }
 }
 pub fn awake()->bool {with(|v|v.moving).unwrap_or(false)}
+pub fn due(frames: &mut crate::frame_pacing::Frames) -> bool {
+    with(|view| view.moving && (!crate::flyout::motion()
+        || frames.due_by(view.hwnd, view.began + transition_duration(view.exiting)))).unwrap_or(false)
+}
 pub fn frame(){
     let done=with(|v|{
         if !v.moving {return None;}
@@ -760,7 +792,7 @@ unsafe extern "system" fn proc(h:HWND,msg:u32,w:WPARAM,l:LPARAM)->LRESULT {
                     if v.drag.is_some() || v.moving || !v.cards.iter().any(|c|c.image.is_some()){return false;}
                     v.exiting=Some(action);
                     v.moving=true;
-                    v.draw();
+                    v.compose(true);
                     true
                 })==Some(true){return LRESULT(0);}
             if let Action::Page(n)=action {with(|v|v.page_by(n));return LRESULT(0);}
@@ -837,6 +869,22 @@ pub fn open(){
 thread_local! {static TEST_WINS: std::cell::RefCell<Vec<shell::AppWindow>> = const { std::cell::RefCell::new(Vec::new()) };}
 #[cfg(test)]
 mod tests{
+    #[test]
+    fn overview_entry_and_actions_have_their_own_deadlines() {
+        use super::{transition_duration, transition_progress, Action, Duration, EXPANSION};
+        assert_eq!(EXPANSION.as_millis(), 285);
+        assert_eq!(transition_duration(None).as_millis(), 260);
+        assert_eq!(transition_duration(Some(Action::Cancel)).as_millis(), 190);
+        assert_eq!(transition_duration(Some(Action::Space(0))).as_millis(), 165);
+        for action in [None, Some(Action::Cancel), Some(Action::Space(1))] {
+            let end = transition_duration(action);
+            assert_eq!(transition_progress(Duration::ZERO, action, true), 0.);
+            assert_eq!(transition_progress(end / 2, action, true), 0.5);
+            assert_eq!(transition_progress(end, action, true), 1.);
+            assert_eq!(transition_progress(Duration::from_secs(1), action, true), 1.);
+            assert_eq!(transition_progress(Duration::ZERO, action, false), 1.);
+        }
+    }
     #[test]
     #[ignore = "interactive DWM check, temporary windows only"]
     fn overview_live() {

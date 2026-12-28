@@ -80,6 +80,9 @@ Feedback, bug reports, and contributions are welcome. If you repost or feature t
 
 | Feature | How to try |
 | --- | --- |
+| [Dynamic Island](docs/dynamic-island.md) | Open **Dock Settings… → Menu Bar → Island settings**. Click the idle capsule for the clock, then select **···** to open tools. Press `Ctrl+F` in the panel to search. Choose how alerts appear under **Notifications → Settings → Capsule preview**. |
+| Dynamic Island only | Under **Dock Settings… → Menu Bar → Dynamic Island**, turn on **Dynamic Island only** and restart MacDock. Follow the island setup wizard on first use. The Windows taskbar stays visible, and MacDock skips the Dock, menu bar and other desktop enhancements. To restore your previous preferences, open `macdock.exe` again or run `.\macdock.exe --settings`, turn off the switch and restart MacDock. |
+| App switching | Tap `Alt+Tab` to switch without opening the panel. Hold Alt to browse. The highlight speeds up on rapid presses, and releasing Alt selects the last choice. A dark background appears while the blur finishes. |
 | Rain & snow on glass | Top-left menu → **Rain & Snow** → **Always snow** or **Always rain**. When set to **Weather sync**, precipitation depends on live weather data. |
 | Mid-animation Genie bounce-back | Click the active app's dock icon to minimize it, then click it again mid-animation to reverse and expand immediately. |
 | Mission Control | Press `Ctrl + Alt + F3` to pick from live window previews. The Show Desktop button on the right temporarily moves windows aside. |
@@ -88,6 +91,12 @@ Feedback, bug reports, and contributions are welcome. If you repost or feature t
 | Media controls | Play audio in any player that supports Windows System Media Transport Controls, then hover the left media area on the dock to pause or skip. NetEase Cloud Music heart toggle uses a global shortcut — see [Quick Start](docs/quick-start.en.txt). |
 
 This release uses unified presets for icon size, magnification scale, and bottom margin to keep appearance settings streamlined.
+
+### Animation and performance
+
+Open **Dock Settings… → General → Animation FPS limit**. **Match display** is the default. You can cap animations at 30, 60, 90, 120, 144, 165 or 240 FPS. For another limit, choose **Custom frame rate…**, enter a positive whole number and press `Enter` to save or `Esc` to cancel. Changes take effect without a restart. A higher cap stays saved when you move to a slower display.
+
+**Adaptive effects** is off by default to keep the full effects. When enabled, it temporarily combines background effect updates during sustained load and restores normal updates when the load drops. **Dock → Reduce motion** still takes priority and keeps your frame rate preference.
 
 ## Adjusting an Individual App Icon
 
@@ -145,8 +154,12 @@ Window and tray behavior may vary across WeChat versions; detection and tray cal
 
 ## Local Data & Network Access
 
+- Optional timing diagnostics are off by default. Start MacDock with `MACDOCK_FRAME_STATS=1` to append switcher and animation timings to `%APPDATA%\MacDock-Preview-V2\frame-stats.log` (up to 2 MiB). Each line contains a session number, phase and elapsed microseconds. The foreground event measures when MacDock observes a window change. Actual keyboard readiness requires a separate test. `MACDOCK_GENIE_STATS=1` adds window animation details to `genie.log`. Omit the variables at the next launch to disable the diagnostics.
+- In Dock timing samples, 0 identifies the main Dock and higher numbers identify the secondary Docks. `dock_work` measures processing time, `dock_submit_gap` measures time between changed frames, and `dock_wake_to_submit` measures the first update after waking. `composition_wait` records the shared wait for Windows. Use a display trace to verify the frames actually shown.
 - Settings and notes are stored in `%APPDATA%\MacDock-Preview-V2`. Although portable with no installer, it writes configuration data locally.
+- Dynamic Island has separate controls for AI sessions, approval hooks, Windows notifications, clipboard history and online services. See the [island guide](docs/dynamic-island.md) for what gets saved, how to revoke access and what an import changes.
 - Genie animations may cache minimized window snapshots in `%LOCALAPPDATA%\MacDock-Preview-V2\snaps`. These images can contain private screen contents — never upload this cache directory to a public Issue.
+- When restoring one window, Genie may briefly hold the background of the restore area in memory so the app can repaint while the animation runs. This background and the temporary frame requested from the app stay out of the preview cache. Opening a window does not wait for a saved image to load.
 - **Show AI Usage** is off by default for new setups (existing Preview users keep their saved setting — please check the menu toggle). When enabled, MacDock reads local session logs from tools such as Claude Code, Codex, and Antigravity; disabling it stops polling. Enabling the separate Claude quota lookup uses your existing local login credentials to query Anthropic's usage endpoint.
 - The Weather widget queries Open-Meteo for city lookup and forecasts. Selecting a web search result opens your default browser. This fork does not connect to the upstream auto-updater.
 
@@ -161,6 +174,8 @@ cargo +stable-x86_64-pc-windows-gnu build --release --locked --target x86_64-pc-
 Copy-Item -LiteralPath .\fonts -Destination .\target\x86_64-pc-windows-gnu\release -Recurse -Force
 .\target\x86_64-pc-windows-gnu\release\macdock.exe
 ```
+
+If your GNU toolchain lacks `as.exe` or `dlltool.exe`, prepend the directory containing both tools from the same x64 MinGW-w64 Binutils installation to the build process’s `PATH`. If needed, append `-C dlltool=<full path to dlltool.exe>` to the target’s Rust compiler flags, using the matching executable. Keep existing paths and flags intact.
 
 Dependencies are pinned in `Cargo.lock`. Build on Windows so the Genie HLSL shader is compiled and embedded. Some tests require a live desktop, display, or media player and are skipped by default. Runtime fonts are included in the repository; Python is not required for standard builds.
 

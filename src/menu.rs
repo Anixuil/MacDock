@@ -3,6 +3,7 @@
 //! chosen entry. The window holds the mouse capture, so a click anywhere else closes it.
 
 use std::cell::RefCell;
+use std::time::{Duration, Instant};
 
 use tiny_skia::{Color, FillRule, Paint, Pixmap, PixmapPaint, Stroke, Transform};
 use windows::core::w;
@@ -78,6 +79,25 @@ const MENU_RADIUS:f32=20.;
 const ITEM_H: f64 = 28.0;
 const SEP_H: f64 = 9.0;
 const MIN_W: f64 = 222.0;
+const OPEN_DURATION: Duration = Duration::from_millis(115);
+
+#[derive(Debug, PartialEq)]
+enum OpeningStep {
+    Wait(Duration),
+    Draw(f32),
+    Finish,
+}
+
+/// 菜单单独运行消息泵。即使手动帧率很低，也要在原定的开场时长内显示完整菜单。
+fn opening_step(elapsed: Duration, until_frame: Duration) -> OpeningStep {
+    if elapsed >= OPEN_DURATION {
+        OpeningStep::Finish
+    } else if until_frame.is_zero() {
+        OpeningStep::Draw(elapsed.as_secs_f32() / OPEN_DURATION.as_secs_f32())
+    } else {
+        OpeningStep::Wait(until_frame.min(OPEN_DURATION - elapsed))
+    }
+}
 
 struct State {
     hover: Option<usize>,
@@ -294,7 +314,6 @@ fn track(owner: HWND, entries: &[Entry], at: Anchor, dpi: f64, neighbour: Option
             surface.as_mut().and_then(|sf| Pixmap::from_vec(if from_bar {background.clone()?} else {sf.bytes().to_vec()},
                 tiny_skia::IntSize::from_wh(wpx as u32,hpx as u32)?))
         } else { None };
-        let began = std::time::Instant::now();
         let show = |sf: &mut Surface, image: Option<&Pixmap>, t: f32| {
             if let Some(img) = image.filter(|_| t<1.) {
                 let remain = 1. - crate::gfx::reveal(t);
@@ -316,8 +335,30 @@ fn track(owner: HWND, entries: &[Entry], at: Anchor, dpi: f64, neighbour: Option
                 sf.present(hwnd,x,yy);
             }
         };
-        if opening.is_some() && SetTimer(hwnd,1,15,None)==0 { opening=None; }
+        let began = Instant::now();
+        let mut clock = crate::frame_pacing::Pacer::default();
+        if opening.is_some() { clock.timer_due(hwnd, began); }
         if let Some(sf)=surface.as_mut() { show(sf,opening.as_ref(),0.); }
+        // 每次先响应输入。队列连续有消息时也检查截止时间，防止菜单卡在半透明状态。
+        let mut advance_opening = |image: &mut Option<Pixmap>, surface: &mut Option<Surface>| {
+            // PeekMessageW 也会同步分派跨线程发来的关闭或失去捕获消息。
+            if GetCapture() != hwnd || with(|st| st.result).flatten().is_some() {
+                return Duration::ZERO;
+            }
+            let until_frame = clock.remaining();
+            let now = Instant::now();
+            let progress = match opening_step(now.duration_since(began), until_frame) {
+                OpeningStep::Wait(delay) => return delay,
+                OpeningStep::Draw(t) => {
+                    clock.timer_due(hwnd, now);
+                    t
+                }
+                OpeningStep::Finish => 1.,
+            };
+            if let Some(sf) = surface { show(sf, image.as_ref(), progress); }
+            if progress >= 1. { *image = None; }
+            Duration::ZERO
+        };
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         let previous = GetForegroundWindow();
         let _ = SetForegroundWindow(hwnd);
@@ -355,7 +396,20 @@ fn track(owner: HWND, entries: &[Entry], at: Anchor, dpi: f64, neighbour: Option
                 // something took the capture without telling us (a shell popup): treat as dismiss
                 break;
             }
-            if !GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
+            // 开场时只在没有消息的间隙等待下一帧。静止后继续用阻塞式消息泵。
+            let quit = if opening.is_some() {
+                if !PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE).as_bool() {
+                    let delay = advance_opening(&mut opening, &mut surface);
+                    crate::frame_pacing::wait_messages(delay);
+                    continue;
+                }
+                msg.message == WM_QUIT
+            } else {
+                let status = GetMessageW(&mut msg, HWND::default(), 0, 0).0;
+                if status < 0 { break; }
+                status == 0
+            };
+            if quit {
                 PostQuitMessage(msg.wParam.0 as i32);
                 break;
             }
@@ -434,13 +488,11 @@ fn track(owner: HWND, entries: &[Entry], at: Anchor, dpi: f64, neighbour: Option
             if refreshed || hover != drawn_hover || point_light!=drawn_pointer {
                 drawn_pointer=point_light;
                 drawn_hover = hover;
-                if opening.take().is_some() { let _ = KillTimer(hwnd,1); }
+                opening = None;
                 draw(&mut surface, hover, &background);
                 if let Some(sf)=surface.as_ref() { sf.present(hwnd,x,yy); }
-            } else if opening.is_some() && msg.hwnd == hwnd && msg.message == WM_TIMER {
-                let t = (began.elapsed().as_secs_f32()/0.115).min(1.);
-                if let Some(sf)=surface.as_mut() { show(sf,opening.as_ref(),t); }
-                if t>=1. { opening=None; let _ = KillTimer(hwnd,1); }
+            } else if opening.is_some() {
+                advance_opening(&mut opening, &mut surface);
             }
         }
         STATE.with(|s| *s.borrow_mut() = None);
@@ -468,6 +520,29 @@ fn track(owner: HWND, entries: &[Entry], at: Anchor, dpi: f64, neighbour: Option
         }
     }
     result
+}
+
+#[test]
+fn menu_opening_tracks_frame_deadlines_and_finishes_on_time() {
+    for hz in [1, 5, 30, 60, 120, 144, 165, 240] {
+        let period = Duration::from_secs_f64(1. / hz as f64);
+        let mut elapsed = Duration::ZERO;
+        let mut drawn = 0;
+        while elapsed < OPEN_DURATION {
+            let OpeningStep::Wait(sleep) = opening_step(elapsed, period) else { panic!("early menu frame") };
+            assert!(sleep > Duration::ZERO && sleep <= period);
+            elapsed += sleep;
+            if elapsed < OPEN_DURATION {
+                let OpeningStep::Draw(t) = opening_step(elapsed, Duration::ZERO) else { panic!("missed menu frame") };
+                assert!((0.0..1.).contains(&t));
+                drawn += 1;
+            }
+        }
+        assert_eq!(elapsed, OPEN_DURATION);
+        assert_eq!(opening_step(elapsed, period), OpeningStep::Finish);
+        assert_eq!(drawn, (0.115 * hz as f64).ceil() as i32 - 1);
+    }
+    assert_eq!(opening_step(Duration::from_millis(130), Duration::ZERO), OpeningStep::Finish);
 }
 
 #[test]

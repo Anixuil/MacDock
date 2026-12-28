@@ -1,4 +1,4 @@
-//! The dock (port of DockWindow.cs): frosted plate, smooth magnification, launch and attention bounces,
+//! The dock (port of DockWindow.cs): frosted plate, smooth magnification, launch animation,
 //! running dots, unread badges, hover label, Trash, drag to reorder or remove, context menus, auto-hide and
 //! an AppBar so maximized windows stop above it. One layered window that tiny-skia paints straight into.
 
@@ -68,16 +68,33 @@ const TIMER_WALLPAPER_SETTLE: usize = 8;
 const TIMER_SNOW: usize = 9;
 const TIMER_MUSIC: usize = 10;
 const TIMER_WORKAREA: usize = 11;
+const TIMER_DWELL: usize = 12;
 /// changes behind the plate (video, a window dragged) repaint at most this often; hover and magnify stay at full rate
 const BACKDROP_FPS: f64 = 20.0;
+/// 只合并同一窗口的持续视频帧。新窗首帧单独处理，窗口移动始终保留原有频率。
+fn backdrop_fps(layout: bool, reduced: bool, limit: u32) -> f64 {
+    if layout { return 60.; }
+    let rate = if reduced { 10. } else { BACKDROP_FPS };
+    if limit == 0 { rate } else { rate.min(f64::from(limit)) }
+}
+
+/// 真实进度在减动模式和窄屏上仍按秒更新。播放指示不需要持续占用高刷帧。
+fn music_interval_ms(wave: bool, progress: bool, limit: u32) -> u32 {
+    if wave {
+        if limit == 0 { 62 } else { 62.max(1000u32.div_ceil(limit)) }
+    } else if progress {
+        1000
+    } else {
+        0
+    }
+}
 const ABN_POSCHANGED: usize = 1;
 const ABN_FULLSCREENAPP: usize = 2;
+const HSHELL_WINDOWDESTROYED: usize = 2;
 const HSHELL_FLASH: usize = 0x8006;
 const SPI_SETDESKWALLPAPER: usize = 0x14;
 const TRASH: &str = "shell:RecycleBinFolder";
 const WM_MOUSELEAVE: u32 = 0x02A3;
-const ATTENTION_HOP: f64 = 0.5;
-const ATTENTION_CYCLE: f64 = 1.1;
 const LAUNCH_PERIOD: f64 = 0.62;
 /// seconds the pointer rests on an app with several windows before they fan out
 const FAN_DWELL: f64 = 0.4;
@@ -99,6 +116,7 @@ pub enum DockEv {
     Settings,
     Volume(i16),
     Wake,
+    Music,
     Down,
     CancelPress,
     Up,
@@ -116,6 +134,7 @@ pub enum DockEv {
     WorkAreaChanged,
     WorkAreaSettled,
     Flash(isize),
+    WindowDestroyed(isize),
     AppBar(usize, isize),
     /// something behind the plate changed (true: windows moved; false: a window drew)
     Backdrop(bool),
@@ -130,7 +149,7 @@ pub enum DockEv {
     /// files dropped at screen px (x, y)
     DropFiles(Vec<String>, i32, i32, bool),
     /// a card of the window fan was clicked: bring this window up
-    FanPick(isize),
+    FanPick(crate::fan::Target),
 }
 
 /// What the dock wants done by the app around it.
@@ -138,6 +157,8 @@ pub enum Act {
     Quit,
     Fullscreen,
     DockClick { front: HWND, wins: Vec<HWND>, active: bool },
+    /// A specific, already visible window was chosen in the Dock.
+    Activate { target: HWND, pid: u32 },
     /// minimize these windows (the genie animates `fg` into its icon first)
     Minimize { fg: HWND, wins: Vec<HWND> },
     /// restore these minimized windows (back to front) and bring `front` forward
@@ -156,6 +177,40 @@ thread_local! {
 
 fn fresh_used(layer: &Option<([u32; 6], Pixmap, i32, i32)>, key: &[u32; 6]) -> bool {
     layer.as_ref().is_some_and(|l| glass_matches(&l.0,key))
+}
+
+// Live windows can invalidate the composition every frame. Reuse its storage
+// but always restore the clean wallpaper before drawing translucent windows.
+fn reset_composite(wall: &Pixmap, previous: Option<Pixmap>) -> Pixmap {
+    if let Some(mut image) = previous.filter(|p| p.width() == wall.width() && p.height() == wall.height()) {
+        image.data_mut().copy_from_slice(wall.data());
+        image
+    } else {
+        wall.clone()
+    }
+}
+
+#[cfg(test)]
+mod composite_tests {
+    use super::*;
+
+    #[test]
+    fn reuse_restores_wallpaper_and_handles_rotated_strip() {
+        let mut wall = Pixmap::new(8, 4).unwrap();
+        wall.fill(Color::from_rgba8(10, 20, 30, 255));
+        let mut frame = reset_composite(&wall, None);
+        let storage = frame.data().as_ptr();
+        frame.fill(Color::TRANSPARENT);
+        let frame = reset_composite(&wall, Some(frame));
+        assert_eq!(frame.data().as_ptr(), storage);
+        assert_eq!(frame.data(), wall.data());
+        assert_ne!(frame.data(), &[0; 128]);
+
+        let rotated = Pixmap::new(4, 8).unwrap();
+        let frame = reset_composite(&rotated, Some(frame));
+        assert_eq!((frame.width(), frame.height()), (4, 8));
+        assert_eq!(frame.data(), rotated.data());
+    }
 }
 
 // The sum of overlapping lobes varies by about 0.09 logical px per slot.
@@ -270,8 +325,47 @@ fn previews_open() -> bool {
 }
 
 fn previews_hide() {
+    crate::fan::next_preview();
     crate::picker::hide();
     crate::fan::hide();
+}
+
+/// Selecting a specific window never toggles the rest of its application.
+fn select_window(target: HWND, pid: u32) -> Option<Act> {
+    if !shell::dock_target(target, pid) { return None; }
+    if unsafe { IsIconic(target) }.as_bool() {
+        Some(Act::Restore { front: target, minimized: vec![target] })
+    } else {
+        Some(Act::Activate { target, pid })
+    }
+}
+
+/// Keep the selected front window out of the asynchronous background raises.
+fn show_all_windows(
+    visible: &[(HWND, u32)], minimized: Vec<HWND>, mut place: impl FnMut(HWND, HWND),
+) -> Option<Act> {
+    if let Some(&(front, pid)) = visible.first() {
+        for &(other, _) in visible.iter().skip(1).rev() {
+            if other != front { place(other, front); }
+        }
+        if minimized.is_empty() { return Some(Act::Activate { target: front, pid }); }
+        return Some(Act::Restore { front, minimized });
+    }
+    Some(Act::Restore { front: *minimized.first()?, minimized })
+}
+
+fn place_group_member(other: HWND, front: HWND) {
+    unsafe {
+        // An already active front window needs no further activation. Inserting
+        // each peer behind it preserves that order without changing topmost bands.
+        let topmost = |h: HWND| GetWindowLongPtrW(h, GWL_EXSTYLE) & WS_EX_TOPMOST.0 as isize;
+        if GetForegroundWindow() == front && topmost(front) == topmost(other) {
+            let _ = SetWindowPos(other, front, 0, 0, 0, 0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS);
+        } else {
+            shell::raise(other);
+        }
+    }
 }
 
 fn top_corner(r: windows::Win32::Foundation::RECT, p: POINT) -> Option<bool> {
@@ -331,7 +425,12 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 ev(h, DockEv::WorkAreaSettled);
             }
             TIMER_WALLPAPER_SETTLE => ev(h, DockEv::WallpaperSettle),
-            TIMER_SNOW | TIMER_MUSIC => ev(h, DockEv::Wake),
+            TIMER_SNOW => ev(h, DockEv::Wake),
+            TIMER_MUSIC => ev(h, DockEv::Music),
+            TIMER_DWELL => {
+                let _ = KillTimer(h, TIMER_DWELL);
+                ev(h, DockEv::Wake);
+            }
             TIMER_BACKDROP_RECHECK => {
                 let _ = KillTimer(h, TIMER_BACKDROP_RECHECK);
                 ev(h, DockEv::BackdropRecheck);
@@ -358,7 +457,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         crate::backdrop::WM_BACKDROP if w.0 == 3 => ev(h, DockEv::BackdropFirst),
         crate::backdrop::WM_BACKDROP if w.0 == 2 => ev(h, DockEv::BackdropReady),
         crate::backdrop::WM_BACKDROP => ev(h, DockEv::Backdrop(w.0 == 1)),
-        crate::fan::WM_FAN_PICK => ev(h, DockEv::FanPick(w.0 as isize)),
+        crate::fan::WM_FAN_PICK => ev(h, DockEv::FanPick(crate::fan::Target::from_message(w, l))),
         // the window picker closed a window: look at the windows again now, not at the next refresh
         crate::picker::WM_DOCK_REFRESH => ev(h, DockEv::Refresh),
         // the session is ending and we may not get another chance: put the taskbar back now
@@ -371,12 +470,15 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             crate::snow::dock_rim(h, None, None);
             if PRIMARY_HWND.get() == h.0 as isize { PostQuitMessage(0); }
         }
-        // HSHELL_FLASH: an app flashes its taskbar button (FlashWindowEx) asking for attention. It is
-        // HSHELL_REDRAW (6, the title changed) plus the high bit, so compare it whole: masked, every title change
-        // of a window in the background bounced its icon (a terminal with a spinner in its title: forever).
+        // Compare the complete code. HSHELL_REDRAW without the high bit is only a title change.
         m if m != 0 && m == SHELLHOOK.get() => {
+            if PRIMARY_HWND.get()==h.0 as isize && matches!(w.0,HSHELL_FLASH|4|0x8004|HSHELL_WINDOWDESTROYED) {
+                crate::island::send(crate::island::Event::Shell(w.0 as u32,l.0));
+            }
             if w.0 == HSHELL_FLASH {
                 ev(h, DockEv::Flash(l.0));
+            } else if w.0 == HSHELL_WINDOWDESTROYED {
+                ev(h, DockEv::WindowDestroyed(l.0));
             }
         }
         _ => {}
@@ -406,15 +508,43 @@ pub fn create_window() -> HWND {
 
 // ------------------------------------------------------------------ dock items
 
-// One reusable sample per item. Keep the same area filter across the entire
-// hover wave, including fractional translations when size returns to 1x.
+/// 平移中的相邻图标会反复经过相同的亚像素位置。原图、尺寸和两个方向的小数偏移全都相同时
+/// 才能复用面积采样。只在等尺寸平移时保留少量历史，不为连续缩放的每一帧分配位图。
+type SampleKey = (i32,i32,i32);
+
 struct IconSample {
     source: std::rc::Weak<Pixmap>,
-    key: (i32,i32,i32),
+    key: SampleKey,
     pixels: Pixmap,
+    reflection: [u8;3],
+    translations: Vec<(SampleKey,Pixmap)>,
 }
 
 impl IconSample {
+    const TRANSLATION_BYTES: usize = 48 * 1024;
+
+    /// 切到已有的采样，或为新位置腾出可写缓冲。额外缓存每个图标最多三张、总计不超过 48 KiB。
+    fn reuse_translation(&mut self, key: SampleKey) -> bool {
+        if let Some((old,pixels)) = self.translations.iter_mut().find(|(k,_)| *k == key) {
+            std::mem::swap(&mut self.pixels,pixels);
+            *old = self.key;
+            return true;
+        }
+        if key.2 != self.key.2 {return false;}
+        let capacity = (Self::TRANSLATION_BYTES / self.pixels.data().len()).min(3);
+        if capacity == 0 {return false;}
+        let spare = if self.translations.len() < capacity {
+            Pixmap::new(self.pixels.width(),self.pixels.height())
+        } else {
+            Some(self.translations.remove(0).1)
+        };
+        if let Some(spare) = spare {
+            let pixels = std::mem::replace(&mut self.pixels,spare);
+            self.translations.push((self.key,pixels));
+        }
+        false
+    }
+
     fn draw(cache:&mut Option<Self>, dst:&mut tiny_skia::PixmapMut, src:&Rc<Pixmap>,
             x:f32, y:f32, size:f32)->bool {
         let n=src.width();
@@ -422,23 +552,149 @@ impl IconSample {
         // Quantize only the cache key; the sampled footprint is subpixel.
         let (qx,qy)=((x*64.).round() as i32,(y*64.).round() as i32);
         let key=(qx.rem_euclid(64),qy.rem_euclid(64),(size.min(n as f32)*64.).round() as i32);
+        let (left, top) = (qx.div_euclid(64), qy.div_euclid(64));
+        if key == (0, 0, n as i32 * 64) {
+            // A native-size, pixel-aligned image is already the exact area sample.
+            gfx::blit_over(dst, src, left, top);
+            return true;
+        }
         // Allocate for the actual output footprint, with spare room for fractional edges.
         // Grow in buckets during hover and keep the source image at its native resolution.
         let needed=(key.2 as u32).div_ceil(64)+1;
-        let side=needed.next_multiple_of(16).min(n+1);
         if cache.as_ref().is_none_or(|c| c.pixels.width()<needed) {
+            let current = cache.as_ref().map_or(0, |c| c.pixels.width());
+            let side = needed.max(current + current / 2).next_multiple_of(16).min(n + 1);
             let Some(pixels)=Pixmap::new(side,side) else {return false};
-            *cache=Some(Self{source:std::rc::Weak::new(),key,pixels});
+            *cache=Some(Self{source:std::rc::Weak::new(),key,pixels,reflection:[0;3],translations:Vec::new()});
         }
         let Some(c)=cache.as_mut() else {return false};
-        if c.source.as_ptr()!=Rc::as_ptr(src) || c.key!=key {
-            gfx::sample_icon(src,&mut c.pixels,key.0 as f32/64.,key.1 as f32/64.,key.2 as f32/64.);
-            c.key=key;
+        let replaced=c.source.as_ptr()!=Rc::as_ptr(src);
+        if replaced {
+            c.translations.clear();
+            c.reflection=gfx::icon_reflection(src);
             c.source=Rc::downgrade(src);
         }
-        gfx::blit_over(dst,&c.pixels,qx.div_euclid(64),qy.div_euclid(64));
+        if replaced || c.key!=key {
+            if replaced || !c.reuse_translation(key) {
+                gfx::sample_icon(src,&mut c.pixels,key.0 as f32/64.,key.1 as f32/64.,key.2 as f32/64.);
+            }
+            c.key=key;
+        }
+        // A shrinking icon keeps its larger allocation. The area filter never
+        // writes coverage beyond ceil(fractional origin + sampled size).
+        let width = ((key.0 + key.2) as u32).div_ceil(64);
+        let height = ((key.1 + key.2) as u32).div_ceil(64);
+        gfx::blit_corner(dst, &c.pixels, left, top, width, height);
         true
     }
+}
+
+fn hover_label_box(
+    edge: DockEdge,
+    (win_w, win_h): (f64, f64),
+    (ix, iy, size, wide): (f64, f64, f64, f64),
+    (lw, lh): (f64, f64),
+) -> (f64, f64, f64, f64) {
+    let max_x = (win_w - lw - 4.0).max(4.0);
+    let (x, y) = match edge {
+        DockEdge::Bottom => (
+            (ix + size * wide / 2.0 - lw / 2.0).clamp(4.0, max_x),
+            iy - lh - 10.0,
+        ),
+        DockEdge::Left | DockEdge::Right => {
+            let x = if edge == DockEdge::Left { (ix + size + 10.0).min(max_x) } else { (ix - lw - 10.0).max(4.0) };
+            (x, (iy + size / 2.0 - lh / 2.0).clamp(4.0, (win_h - lh - 4.0).max(4.0)))
+        }
+    };
+    (x, y, lw, lh)
+}
+
+#[cfg(test)]
+mod icon_sample_tests {
+    use super::*;
+
+    #[test]
+    fn hover_label_tracks_current_icon_on_each_edge() {
+        let label = (96., 28.);
+        let bottom = |icon| hover_label_box(DockEdge::Bottom, (620., 190.), icon, label);
+        assert_eq!(bottom((10., 90., 48., 1.)), (4., 52., 96., 28.));
+        assert_eq!(bottom((166.5, 77.25, 64., 1.5)), (166.5, 39.25, 96., 28.));
+        assert_eq!(bottom((578., 86., 42., 1.)), (520., 48., 96., 28.));
+        let side = |edge, x| hover_label_box(edge, (180., 620.), (x, 142., 44., 1.), label);
+        assert_eq!(side(DockEdge::Left, 5.), (59., 150., 96., 28.));
+        assert_eq!(side(DockEdge::Right, 131.), (25., 150., 96., 28.));
+    }
+
+    #[test]
+    fn clipped_hover_samples_match_full_footprint() {
+        let mut cache = None;
+        for n in [59, 120, 192] {
+            let mut icon = Pixmap::new(n, n).unwrap();
+            for (i, pixel) in icon.data_mut().chunks_exact_mut(4).enumerate() {
+                let a = (i % 256) as u8;
+                pixel.copy_from_slice(&[a / 2, a, a / 3, a]);
+            }
+            let icon = Rc::new(icon);
+            let mut reference = Pixmap::new(n + 1, n + 1).unwrap();
+            let size = n as f32;
+            for (x, y, side) in [
+                (2.125, -0.25, 17.75), (-2.25, 4.5, size - 0.25),
+                (7., 3., size), (4.984375, 5.75, 16.25),
+                (2., 1., 16.), (-3., -4., 16.), (144.25, 180., 28.625),
+            ] {
+                let mut actual = Pixmap::new(171, 189).unwrap();
+                actual.fill(Color::from_rgba8(33, 90, 117, 238));
+                let mut expected = actual.clone();
+                assert!(IconSample::draw(&mut cache, &mut actual.as_mut(), &icon, x, y, side));
+                gfx::sample_icon(&icon, &mut reference, x - x.floor(), y - y.floor(), side);
+                gfx::blit_over(&mut expected.as_mut(), &reference, x.floor() as i32, y.floor() as i32);
+                assert!(actual.data() == expected.data(), "icon {n}, ({x}, {y}) at {side}");
+            }
+        }
+    }
+
+    #[test]
+    fn translated_icons_keep_exact_coverage_and_drop_replaced_sources() {
+        let icon = |r| {
+            let mut pixels = Pixmap::new(96,96).unwrap();
+            pixels.fill(Color::from_rgba8(r,70,152,207));
+            Rc::new(pixels)
+        };
+        let first=icon(30);
+        let second=icon(220);
+        let mut cache=None;
+        let mut frame=Pixmap::new(140,140).unwrap();
+        let mut expected=frame.clone();
+        let mut sample=Pixmap::new(97,97).unwrap();
+        let draw=|cache:&mut Option<IconSample>, dst:&mut Pixmap, src:&Rc<Pixmap>, x:f32| {
+            dst.fill(Color::from_rgba8(11,52,66,241));
+            assert!(IconSample::draw(cache,&mut dst.as_mut(),src,x,4.125,53.75));
+        };
+        draw(&mut cache,&mut frame,&first,1.25);
+        let active=cache.as_ref().unwrap().pixels.data().as_ptr();
+        draw(&mut cache,&mut frame,&first,2.5);
+        draw(&mut cache,&mut frame,&first,3.25);
+        assert_eq!(cache.as_ref().unwrap().pixels.data().as_ptr(),active);
+        for i in -60..=60 {
+            let x=i as f32/64.;
+            draw(&mut cache,&mut frame,&first,x);
+            expected.fill(Color::from_rgba8(11,52,66,241));
+            gfx::sample_icon(&first,&mut sample,x-x.floor(),0.125,53.75);
+            gfx::blit_over(&mut expected.as_mut(),&sample,x.floor() as i32,4);
+            assert!(frame.data()==expected.data());
+            let extra=&cache.as_ref().unwrap().translations;
+            assert!(extra.len()<=3);
+            assert!(extra.iter().map(|(_,image)|image.data().len()).sum::<usize>()<=IconSample::TRANSLATION_BYTES);
+        }
+        draw(&mut cache,&mut frame,&second,60./64.);
+        assert_ne!(frame.data(),expected.data());
+        assert!(cache.as_ref().unwrap().translations.is_empty());
+        assert_eq!(cache.unwrap().reflection,gfx::icon_reflection(&second));
+    }
+}
+
+fn badges_visible(cfg: &Config, hide: f64) -> bool {
+    cfg.badges && !cfg.dock_hidden && hide < 1.0
 }
 
 struct Item {
@@ -477,11 +733,6 @@ struct Item {
     launching: bool,
     launch_started: Instant,
     wins_at_launch: usize,
-    attention: bool,
-    attention_bounce: bool,
-    attention_started: Instant,
-    /// the last flash of this app's request; a flash soon after its bounces ended is the same request
-    attention_last: Option<Instant>,
     dot: f64,
     /// how many running dots are drawn, eased towards the window count (1.0 ..= MAX_DOTS)
     dots: f64,
@@ -489,6 +740,8 @@ struct Item {
     dot_dark: bool,
     badge: u32,
     badge_text: Option<(u32, Pixmap)>,
+    /// A flashing taskbar button identifies a window, never a message count.
+    flash_sources: Vec<(HWND, u32)>,
 }
 
 impl Item {
@@ -497,9 +750,38 @@ impl Item {
             key, name, launch: None, aumid: None, profile_directory: None, exe: None, trash: false, stack: false, batteries: false, folder: false, wide: 1.0, sep_before: false, icon, sample:None, wins: Vec::new(), ring: Vec::new(),
             scale: 1.0, scale_velocity: 0., presence_velocity: 0., shift_velocity: 0., displaced: false, slot_x: 0., presence, leaving: false, x: 0.0, size: 0.0, bounce_t: 0.0,
             launching: false, launch_started: Instant::now(), wins_at_launch: 0,
-            attention: false, attention_bounce: false, attention_started: Instant::now(), attention_last: None,
-            dot: 0.0, dots: 1.0, dot_dark: false, badge: 0, badge_text: None,
+            dot: 0.0, dots: 1.0, dot_dark: false, badge: 0, badge_text: None, flash_sources: Vec::new(),
         }
+    }
+
+    fn flash_dot(&self) -> bool {
+        self.badge == 0 && !self.flash_sources.is_empty()
+    }
+
+    /// Return true only when the visible badge changes. A timer-driven flash can repeat indefinitely.
+    fn remember_flash(&mut self, source: (HWND, u32), foreground: [HWND; 2]) -> bool {
+        if self.leaving || !self.wins.iter().any(|w| (w.hwnd, w.pid) == source)
+            || self.wins.iter().any(|w| foreground.contains(&w.hwnd))
+            || self.flash_sources.contains(&source)
+        {
+            return false;
+        }
+        let changed = self.badge == 0 && self.flash_sources.is_empty();
+        self.flash_sources.push(source);
+        changed
+    }
+
+    fn prune_flashes(&mut self, front: bool, destroyed: Option<HWND>) -> bool {
+        if self.flash_sources.is_empty() { return false; }
+        if front {
+            self.flash_sources.clear();
+        } else {
+            // A refresh also catches a missed destroy, moving to a different display or a reused HWND.
+            self.flash_sources.retain(|&(h, pid)| {
+                Some(h) != destroyed && self.wins.iter().any(|w| w.hwnd == h && w.pid == pid)
+            });
+        }
+        self.badge == 0 && self.flash_sources.is_empty()
     }
 
     /// A real app (not the Trash, a stack, the batteries tile or the Apps item).
@@ -596,6 +878,34 @@ fn best_pinned_match(items: &[Item], w: &AppWindow) -> Option<usize> {
     owner
 }
 
+/// Resolve a notice strictly from already loaded icons. A shared browser PID can own several apps.
+fn cached_notice_icon(items: &[Item], window: Option<(isize, u32)>, app_id: &str) -> Option<Pixmap> {
+    let source = window.filter(|&(h, pid)| h != 0 && pid != 0);
+    let matches_id = |id: Option<&str>| !app_id.is_empty() && id.is_some_and(|s| eq_ic(s, app_id));
+    let (mut best, mut highest) = (None, 0);
+    for it in items.iter().filter(|it| it.is_app() && !it.folder && !it.leaving) {
+        if source.is_some_and(|(h, pid)| it.wins.iter().any(|w| w.hwnd.0 as isize == h && w.pid == pid)) {
+            return it.icon.as_deref().cloned();
+        }
+        let score = if matches_id(it.aumid.as_deref()) || it.wins.iter().any(|w| matches_id(w.window_aumid.as_deref())) {
+            3
+        } else if it.wins.iter().any(|w| matches_id(w.aumid.as_deref())) {
+            2
+        } else if source.is_some_and(|(_, pid)| it.wins.iter().any(|w| w.pid == pid)) {
+            1
+        } else {
+            continue;
+        };
+        if score > highest {
+            highest = score;
+            best = it.icon.as_deref();
+        } else if score == highest {
+            best = None;
+        }
+    }
+    best.cloned()
+}
+
 pub(crate) fn running_identity(w: &AppWindow) -> String {
     if let Some(profile) = &w.profile_directory {
         let app = w.aumid.as_deref().or(w.exe.as_deref()).unwrap_or("unknown");
@@ -621,6 +931,14 @@ fn launcher_of(pinned: &str, running: &str) -> bool {
 fn next_in_ring(ring: &[isize], cur: isize, alive: impl Fn(isize) -> bool) -> Option<isize> {
     let at = ring.iter().position(|&h| h == cur)?;
     (1..ring.len()).map(|k| ring[(at + k) % ring.len()]).find(|&h| alive(h))
+}
+
+// A background window can gain focus while the mouse is still down. Only
+// toggle or cycle when the same window was in front throughout the click.
+fn foreground_selection(pressed: HWND, current: HWND, wins: &[HWND], ring: &[isize], cycle: bool) -> Option<HWND> {
+    if pressed != current { return Some(current); }
+    if !cycle || wins.len() < 2 { return None; }
+    next_in_ring(ring, current.0 as isize, |h| wins.contains(&HWND(h as *mut _))).map(|h| HWND(h as *mut _))
 }
 
 /// Keep `ring` to the windows that are still there, in the order it has them, with new ones at the end.
@@ -914,8 +1232,137 @@ pub fn primary_screen() -> (f64, f64, f64) {
     Display::primary().dimensions()
 }
 
-fn now_secs(t: Instant, base: Instant) -> f64 {
-    t.saturating_duration_since(base).as_secs_f64()
+/// 悬停预览和拖入文件分别计时。鼠标静止时可按到期时间唤醒，每次停留只触发一次。
+struct Dwell {
+    key: String,
+    deadline: Option<Instant>,
+}
+
+impl Dwell {
+    fn ready(slot: &mut Option<Self>, key: &str, now: Instant, seconds: f64) -> bool {
+        if let Some(active) = slot.as_mut().filter(|active| active.key == key) {
+            if active.deadline.is_some_and(|at| now >= at) {
+                active.deadline = None;
+                return true;
+            }
+        } else {
+            *slot = Some(Self { key: key.to_owned(), deadline: Some(now + Duration::from_secs_f64(seconds)) });
+        }
+        false
+    }
+}
+
+/// 手动低帧率下保留完整帧间隔；只有真实阻塞才限制单步跳跃。常规帧无需额外查屏幕。
+fn motion_elapsed(elapsed: f64, interval: impl FnOnce() -> Duration) -> f64 {
+    if elapsed <= 0.05 { return elapsed.max(0.); }
+    elapsed.min((interval().as_secs_f64() * 1.5).max(0.05))
+}
+
+/// 鼠标或窗口预览保持 Dock 可见时无需连续绘制，离开后才开始计算自动隐藏的延迟。
+struct AutoHide {
+    left_at: Instant,
+    held: bool,
+}
+
+impl AutoHide {
+    fn visibility(&mut self, now: Instant, held: bool, delay_ms: f64,
+                  peek_until: Option<Instant>) -> (bool, Option<Instant>) {
+        if self.held && !held {
+            self.left_at = now;
+        }
+        self.held = held;
+        if held {
+            return (true, None);
+        }
+        let hide_at = self.left_at + Duration::from_secs_f64(delay_ms / 1000.);
+        let until = peek_until.map_or(hide_at, |peek| peek.max(hide_at));
+        (now < until, (now < until).then_some(until))
+    }
+}
+
+/// 透明像素收不到鼠标离开通知，预览关闭也可能没有指针消息。只为这些停驻状态复用边缘检测。
+#[derive(Clone, Copy, PartialEq)]
+struct PointerWatch {
+    position: (f64, f64),
+    preview_open: bool,
+}
+
+impl PointerWatch {
+    fn needed(held: bool, hover: bool, tracked: bool, preview_open: bool) -> bool {
+        held || (hover && (!tracked || preview_open))
+    }
+}
+
+#[cfg(test)]
+mod idle_tests {
+    use super::*;
+
+    #[test]
+    fn leaving_a_resting_pointer_starts_the_configured_hide_delay() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut hide = AutoHide { left_at: start, held: false };
+        assert_eq!(hide.visibility(start, true, 0., None), (true, None));
+        assert_eq!(hide.visibility(at(5000), false, 0., None), (false, None));
+        assert_eq!(hide.visibility(at(5100), true, 1250., None), (true, None));
+        assert_eq!(hide.visibility(at(7500), false, 1250., None), (true, Some(at(8750))));
+        assert_eq!(hide.visibility(at(8500), false, 1250., None), (true, Some(at(8750))));
+        assert_eq!(hide.visibility(at(8610), true, 1250., None), (true, None));
+        assert_eq!(hide.visibility(at(9300), false, 1250., Some(at(11000))), (true, Some(at(11000))));
+        assert_eq!(hide.visibility(at(11000), false, 1250., Some(at(11000))), (false, None));
+    }
+
+    #[test]
+    fn tracked_hover_sleeps_and_untracked_pixels_keep_a_fallback() {
+        assert!(!PointerWatch::needed(false, true, true, false));
+        assert!(!PointerWatch::needed(false, false, false, false));
+        assert!(PointerWatch::needed(false, true, false, false));
+        assert!(PointerWatch::needed(false, true, true, true));
+        assert!(PointerWatch::needed(true, false, true, false));
+    }
+
+    #[test]
+    fn stationary_actions_fire_once_and_restart_when_the_target_changes() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        for (delay, ms) in [(FAN_DWELL, 400), (SPRING_DWELL, 800)] {
+            let mut state = None;
+            assert!(!Dwell::ready(&mut state, "a", start, delay));
+            assert!(!Dwell::ready(&mut state, "b", at(100), delay));
+            assert_eq!(state.as_ref().unwrap().deadline, Some(at(100 + ms)));
+            assert!(!Dwell::ready(&mut state, "b", at(ms), delay));
+            assert!(Dwell::ready(&mut state, "b", at(100 + ms), delay));
+            assert_eq!(state.as_ref().unwrap().deadline, None);
+            assert!(!Dwell::ready(&mut state, "b", at(1000 + ms), delay));
+            assert!(!Dwell::ready(&mut state, "a", at(1000 + ms), delay));
+            assert!(Dwell::ready(&mut state, "a", at(1001 + 2 * ms), delay));
+        }
+    }
+
+    #[test]
+    fn reduced_decorations_only_throttle_continuous_backdrop_frames() {
+        assert_eq!(backdrop_fps(false, false, 0), 20.);
+        assert_eq!(backdrop_fps(false, true, 0), 10.);
+        for reduced in [false, true] {
+            assert_eq!(backdrop_fps(true, reduced, 1), 60.);
+            assert_eq!(backdrop_fps(false, reduced, 5), 5.);
+        }
+    }
+
+    #[test]
+    fn low_frame_limits_preserve_motion_time_and_media_progress() {
+        for hz in [1, 5, 10, 15, 24, 60, 120, 144] {
+            let period = 1. / f64::from(hz);
+            let dt = motion_elapsed(period, || Duration::from_secs_f64(period));
+            assert!((f64::from(hz) * dt - 1.).abs() < 0.00001);
+            assert_eq!(music_interval_ms(false, true, hz), 1000);
+            assert_eq!(music_interval_ms(false, false, hz), 0);
+            assert_eq!(music_interval_ms(true, false, hz), 62.max(1000u32.div_ceil(hz)));
+        }
+        assert_eq!(music_interval_ms(true, false, 0), 62);
+        assert_eq!(motion_elapsed(0.008, || panic!("regular frame")), 0.008);
+        assert_eq!(motion_elapsed(3., || Duration::from_millis(16)), 0.05);
+    }
 }
 
 // ------------------------------------------------------------------ the dock
@@ -938,6 +1385,7 @@ pub struct Dock {
     icons: HashMap<String, (String, Option<Rc<Pixmap>>)>, // name + icon per item key, kept across app restarts
     surface: Option<Surface>,
     drawn: Vec<u64>, // everything the last rendered frame depended on; same again = skip the frame
+    frame_scratch: Vec<u64>, // swap with drawn after a paint, so steady animation reuses both buffers
     frost: Option<Pixmap>,
     glass: Option<Pixmap>, // just the wallpaper band behind this edge
     glass_map: (f32,f32,f32,f32),
@@ -979,6 +1427,11 @@ pub struct Dock {
     clock: Instant,
     last_t: f64,
     last_paint: Instant,
+    /// 指针停留、按键反馈和自动隐藏使用真实时限，不被低帧率设置拖延。
+    next_action: Option<Instant>,
+    wake_us: usize,
+    ticks: crate::frame_stats::FrameClock,
+    submissions: crate::frame_stats::FrameClock,
     pub awake: bool,
     /// the window is off screen and nothing is drawn: a full-screen app is in front and the dock is not peeking
     hidden: bool,
@@ -995,13 +1448,16 @@ pub struct Dock {
     // auto-hide
     hide: f64,
     peek_until: Instant,
-    last_near: Instant,
+    auto_hide: AutoHide,
+    dwell_timer: bool,
+    pointer_watch: Option<PointerWatch>,
     last_cross: Option<f64>,
     // press / drag
     control_press: Option<controls::Button>,
     control_hover: Option<controls::Button>,
     panels:controls::Panels,
     pressed: Option<String>,
+    pressed_foreground: HWND,
     drag_origin: Option<usize>,
     press_pt: (f64, f64),
     dragging: bool,
@@ -1015,9 +1471,9 @@ pub struct Dock {
     look_pending: bool,
     toasts: Arc<Vec<(String, i64)>>,
     /// the item the pointer rests on, since when, and whether its window fan was opened this time
-    fan_hover: Option<(String, Instant, bool)>,
+    fan_hover: Option<Dwell>,
     /// files dragged over a running app's icon: which app, since when, and whether its window came up already
-    spring: Option<(String, Instant, bool)>,
+    spring: Option<Dwell>,
     /// Christmas: the snow lying on the plate, brushed off by the pointer
     snow: crate::dock_snow::Pile,
     /// the device list generation, icon px, and whether the tile was the side-dock square
@@ -1335,19 +1791,29 @@ impl Dock {
     pub fn new(hwnd: HWND, cfg: Config, display: Display) -> Dock {
         if display.primary || PRIMARY_HWND.get()==0 { PRIMARY_HWND.set(hwnd.0 as isize); }
         let (screen_w, screen_h, dpi) = display.dimensions();
+        let backdrop = if cfg.island_only { None } else { crate::backdrop::Backdrop::new(hwnd, display.primary) };
         let now = Instant::now();
         Dock {
             hwnd, cfg, display, profile:Profile::load(display), library_launch:None, config_dirty: false, shell: Shell::default(), dpi, screen_w, screen_h, fit_b: f64::MAX,
-            win_w: 1.0, win_h: 1.0, items: Vec::new(), icons: HashMap::new(), surface: None, drawn: Vec::new(), frost: None, glass: None, glass_map: (1.,1.,0.,0.), system_dark: crate::sysctl::system_dark(), wall_settle: 0, wall_sig: (0, 0), backdrop: crate::backdrop::Backdrop::new(hwnd, display.primary), backdrop_gen: 0, bd_due: (false, false), bd_last: 0.0, bd_timer: false, behind: None, glass_layer: None, over: None, wall_strip: None,
+            win_w: 1.0, win_h: 1.0, items: Vec::new(), icons: HashMap::new(), surface: None, drawn: Vec::new(), frame_scratch: Vec::new(), frost: None, glass: None, glass_map: (1.,1.,0.,0.), system_dark: crate::sysctl::system_dark(), wall_settle: 0, wall_sig: (0, 0), backdrop, backdrop_gen: 0, bd_due: (false, false), bd_last: 0.0, bd_timer: false, behind: None, glass_layer: None, over: None, wall_strip: None,
             label: None, label_alpha: 0.0, menu_up: false, pin_drag:false,pin_space:0.,pin_velocity:0.,drag_files: false, label_at: (0.0, 0.0, 0.0, 0.0), hovered: None, plate_left: 0.0, focus_shift: 0.0, focus_velocity: 0., sweep_from: None, tracking_time:0., label_hold:0., glint: None, glint_velocity:0., glint_power:0., corner: None,
             plate_w: 0.0, seps: Vec::new(), groups: Default::default(), running_now: HashMap::new(), clock: now, last_t: 0.0, last_paint: now, awake: false, hidden: false,
+            next_action: None, wake_us: 0, ticks: Default::default(), submissions: Default::default(),
             maximized: false,
             fullscreen: false,
             sig: String::new(), refreshes: 0, appbar: false, reserved: None,
-            hide: 0.0, peek_until: now, last_near: now, last_cross: None,
-            control_press: None, control_hover: None, panels:Default::default(), pressed: None, drag_origin: None, press_pt: (0.0, 0.0), dragging: false, drag_out: false, drag_x: 0.0,
+            hide: 0.0, peek_until: now, auto_hide:AutoHide{left_at:now,held:false}, dwell_timer:false, pointer_watch:None, last_cross: None,
+            control_press: None, control_hover: None, panels:Default::default(), pressed: None, pressed_foreground: HWND::default(), drag_origin: None, press_pt: (0.0, 0.0), dragging: false, drag_out: false, drag_x: 0.0,
             last_app: unsafe { GetForegroundWindow() },
             seen: None, toasts: Arc::default(), look_pending: false, fan_hover: None, spring: None, snow: crate::dock_snow::Pile::new(), batt_drawn: (u64::MAX, 0, false), tiles_seen: 0, dl_dir: None, dl_icon: None, trash_icon: None,
+        }
+    }
+
+    /// The island also receives application alerts through the hidden message window.
+    pub fn listen_for_shell_events(&self) {
+        unsafe {
+            SHELLHOOK.set(RegisterWindowMessageW(w!("SHELLHOOK")));
+            let _ = RegisterShellHookWindow(self.hwnd);
         }
     }
 
@@ -1365,10 +1831,8 @@ impl Dock {
             if self.cfg.badges {
                 SetTimer(self.hwnd, TIMER_TOASTS, 3000, None);
             }
-            let m = RegisterWindowMessageW(w!("SHELLHOOK"));
-            SHELLHOOK.set(m);
-            let _ = RegisterShellHookWindow(self.hwnd);
         }
+        self.listen_for_shell_events();
         if self.cfg.dock_hidden {self.conceal();return;}
         self.wake();
         self.frame();
@@ -1381,6 +1845,7 @@ impl Dock {
     }
 
     pub fn shutdown(&mut self) {
+        self.cancel_dwell_timer();
         self.unreserve();
         unsafe {
             let _ = DeregisterShellHookWindow(self.hwnd);
@@ -1390,9 +1855,34 @@ impl Dock {
     pub fn wake(&mut self) {
         if self.hidden || self.cfg.dock_hidden { return; }
         if !self.awake {
+            self.cancel_dwell_timer();
             self.awake = true;
+            self.ticks.idle();
+            self.submissions.idle();
+            self.wake_us = crate::frame_stats::now_us();
             self.last_t = self.clock.elapsed().as_secs_f64();
         }
+    }
+
+    fn cancel_dwell_timer(&mut self) {
+        if std::mem::take(&mut self.dwell_timer) {
+            unsafe { let _ = KillTimer(self.hwnd, TIMER_DWELL); }
+        }
+    }
+
+    /// 隐藏、悬停和拖入共用一次性计时器。迟到或无法设定时由主循环继续推进，不漏掉动作。
+    fn sleep_until_next_action(&mut self, hide_at: Option<Instant>) -> bool {
+        let deadline = [hide_at, self.fan_hover.as_ref().and_then(|v| v.deadline),
+            self.spring.as_ref().and_then(|v| v.deadline)].into_iter().flatten().min();
+        if let Some(at) = deadline {
+            let remaining = at.saturating_duration_since(Instant::now());
+            if remaining.is_zero() || self.hwnd.is_invalid() { return false; }
+            let ms = remaining.as_nanos().div_ceil(1_000_000).min(u128::from(u32::MAX)) as u32;
+            self.dwell_timer = unsafe { SetTimer(self.hwnd, TIMER_DWELL, ms, None) != 0 };
+            if !self.dwell_timer { return false; }
+        }
+        self.awake = false;
+        true
     }
 
     // -------------------------------------------------------------- AppBar
@@ -1511,11 +2001,16 @@ impl Dock {
     /// The Settings panel changed the config (already saved): redo what depends on what changed. `relayout`
     /// is false while a size slider is still being dragged (icons are cut again once it is let go).
     pub fn settings_changed(&mut self, old: &Config, relayout: bool) {
+        if self.bd_timer && (old.animation_fps != self.cfg.animation_fps || old.adaptive_effects != self.cfg.adaptive_effects) {
+            // 切回自动模式立即消费等待中的背景，避免旧低帧率定时器继续压住最新画面。
+            unsafe { let _ = KillTimer(self.hwnd, TIMER_BACKDROP); }
+            self.bd_timer=false;
+            self.backdrop_tick();
+        }
         if old.launch_bounce && !self.cfg.launch_bounce {
             // A slow launcher can remain pending after the preference changes.
-            // Stop its arc immediately, without cancelling attention notifications.
             for item in &mut self.items {
-                if !item.attention_bounce {item.bounce_t=0.;}
+                item.bounce_t = 0.;
             }
             self.wake();
         }
@@ -1551,9 +2046,9 @@ impl Dock {
             if self.cfg.dock_hidden {
                 self.unreserve();
                 self.conceal();
-                self.wall_strip=None; self.behind=None; self.glass_layer=None;
-                self.glass=None;self.frost=None;self.over=None;self.label=None;crate::wireless::want(false);
-                unsafe {let _=KillTimer(self.hwnd,TIMER_SNOW);}
+                self.glass = None;
+                self.frost = None;
+                crate::wireless::want(false);
             } else {
                 self.load_frost();
                 if !self.slides_away() {self.reserve();self.hide=0.;}
@@ -1567,6 +2062,7 @@ impl Dock {
         }
         if old.interface_font != self.cfg.interface_font || old.language != self.cfg.language {
             self.label = None;
+            self.panels.clear();
             for item in &mut self.items { item.badge_text = None; }
         }
         if old.badges != self.cfg.badges {
@@ -1580,6 +2076,7 @@ impl Dock {
                     for it in &mut self.items {
                         it.badge = 0;
                         it.badge_text = None;
+                        it.flash_sources.clear();
                     }
                 }
             }
@@ -1654,6 +2151,7 @@ impl Dock {
 
     fn apply_auto_hide(&mut self) {
         if self.slides_away() {
+            self.auto_hide.left_at=Instant::now();
             self.unreserve();
         } else {
             self.reserve();
@@ -1665,7 +2163,7 @@ impl Dock {
     /// The bottom edge is watched for as long as the dock can be slid away: with auto-hide, and while a
     /// full-screen app is in front that the dock comes up over.
     fn sync_edge_timer(&self) {
-        let watch = self.slides_away() && !self.cfg.dock_hidden;
+        let watch = (self.slides_away() || self.pointer_watch.is_some()) && !self.cfg.dock_hidden;
         unsafe {
             if watch {
                 SetTimer(self.hwnd, TIMER_EDGE, EDGE_MS, None);
@@ -1674,6 +2172,14 @@ impl Dock {
             } else {
                 let _ = KillTimer(self.hwnd, TIMER_EDGE);
             }
+        }
+    }
+
+    fn watch_resting_pointer(&mut self, next: Option<PointerWatch>) {
+        let changed = self.pointer_watch.is_some() != next.is_some();
+        self.pointer_watch = next;
+        if changed && !self.slides_away() && !self.hwnd.is_invalid() {
+            self.sync_edge_timer();
         }
     }
 
@@ -1690,7 +2196,7 @@ impl Dock {
         }
     }
 
-    /// Show the dock for a moment even when hidden: a genie aiming at it, an app asking for attention.
+    /// Temporarily reveal the dock for a user action such as minimizing a window.
     pub fn peek(&mut self, seconds: f64) {
         // not over a full-screen app: there only the pointer on the bottom edge brings the dock up
         if self.cfg.dock_hidden || !self.cfg.auto_hide || self.fullscreen {
@@ -1857,9 +2363,15 @@ impl Dock {
     fn conceal(&mut self) {
         previews_hide();
         self.cancel_press();
+        self.cancel_dwell_timer();
+        self.next_action = None;
+        self.set_snow_timer(false);
+        self.auto_hide.held=false;
+        self.watch_resting_pointer(None);
+        self.spring=None;
         self.hovered = None;
         if let Some(layer)=self.backdrop.as_mut(){layer.clear();}
-        self.music_clock(false);
+        self.music_clock(0);
         self.panels.sync(self.hwnd,false);
         self.control_hover=None;
         self.control_press=None;
@@ -1876,7 +2388,18 @@ impl Dock {
             SetTimer(self.hwnd, TIMER_REFRESH, 3000, None);
         }
         self.awake = false;
-        self.surface = None; // its pixels are big; it comes back on the next frame
+        self.release_frame_layers();
+    }
+
+    // Hidden docks skip periodic idle cleanup. Their next frame can rebuild
+    // these transient layers from the retained wallpaper and icon sources.
+    fn release_frame_layers(&mut self) {
+        self.surface = None;
+        self.over = None;
+        self.label = None;
+        self.wall_strip = None;
+        self.behind = None;
+        self.glass_layer = None;
     }
 
     /// Put the dock's window back on screen (slid as far as `hide` says), above everything.
@@ -1904,6 +2427,10 @@ impl Dock {
     }
 
     // -------------------------------------------------------------- items
+
+    pub(crate) fn notice_icon(&self, window: Option<(isize, u32)>, app_id: &str) -> Option<Pixmap> {
+        cached_notice_icon(&self.items, window, app_id)
+    }
 
     /// The shell icon for an item, put on a squircle tile when tiles are on (fetched big, tiled at draw size).
     fn app_icon(&self, key: &str, spec: &str, exe: Option<&str>) -> Option<Rc<Pixmap>> {
@@ -2201,6 +2728,7 @@ impl Dock {
         let first_tail = next[..tail].iter().position(|i| i.batteries || i.stack).unwrap_or(tail);
         next[first_tail].sep_before = first_tail>0;
 
+        let mut counts_changed = false;
         for it in &mut next {
             it.leaving = false;
             if initial {
@@ -2222,6 +2750,7 @@ impl Dock {
                 it.launching = false;
             }
             let now: Vec<isize> = it.wins.iter().map(|w| w.hwnd.0 as isize).collect();
+            counts_changed |= it.ring.len() != now.len();
             update_ring(&mut it.ring, &now);
         }
         // items that vanished shrink away in place before they are dropped
@@ -2248,7 +2777,8 @@ impl Dock {
             self.wake();
         }
         self.update_badges();
-        if self.items.iter().any(|i| i.launching) {
+        // 停驻时打开第二个窗口也要更新指示点并启动悬停预览。
+        if counts_changed || self.items.iter().any(|i| i.launching) {
             self.wake();
         }
     }
@@ -2338,17 +2868,22 @@ impl Dock {
 
     /// Badge = the larger of a "(N)" window title and Action Center toasts since the app was last in front.
     fn update_badges(&mut self) {
+        self.update_badges_for(unsafe { GetForegroundWindow() });
+    }
+
+    fn update_badges_for(&mut self, fg: HWND) {
         let Some(seen) = self.seen.as_mut() else { return };
-        let fg = unsafe { GetForegroundWindow() };
+        let owner = unsafe { GetAncestor(fg, GA_ROOTOWNER) };
         let mut changed = false;
         for it in &mut self.items {
             if it.trash || it.stack || it.batteries {
                 continue;
             }
+            let front = it.wins.iter().any(|w| w.hwnd == fg || w.hwnd == owner);
+            changed |= it.prune_flashes(front, None);
             let mut n = it.wins.iter().map(|w| badges::from_title(&w.title)).max().unwrap_or(0);
             if let Some(a) = &it.aumid {
                 // the app is in front: whatever it showed has been seen
-                let front = it.wins.iter().any(|w| w.hwnd == fg);
                 let at = seen.at(a);
                 let mut fresh = self.toasts.iter().filter(|t| t.1 > at && eq_ic(&t.0, a)).count() as u32;
                 if front && fresh > 0 {
@@ -2362,29 +2897,22 @@ impl Dock {
                 changed = true;
             }
         }
-        if changed {
-            self.wake();
-        }
+        self.badge_changed(changed);
     }
 
-    // -------------------------------------------------------------- attention
+    fn badge_changed(&mut self, changed: bool) {
+        // A fully slid-away dock will paint the latest state on the next user-initiated reveal.
+        if changed && badges_visible(&self.cfg, self.hide) { self.wake(); }
+    }
 
-    fn wants_attention(&mut self, h: HWND) {
-        if h.0.is_null() || h == unsafe { GetForegroundWindow() } {
-            return;
-        }
-        let Some(it) = self.items.iter_mut().find(|i| !i.leaving && i.wins.iter().any(|w| w.hwnd == h)) else { return };
-        // FlashWindowEx with a timer flashes the button about once a second until the app is opened: bounce a
-        // few times for that request, not again after every flash
-        let same = it.attention_last.is_some_and(|t| t.elapsed() < Duration::from_secs(5));
-        it.attention_last = Some(Instant::now());
-        if it.attention || same {
-            return;
-        }
-        it.attention = true;
-        it.attention_started = Instant::now();
-        self.peek(ATTENTION_CYCLE * 5.0);
-        self.wake();
+    fn flash_badge(&mut self, h: HWND) {
+        if !self.cfg.badges || h.0.is_null() { return; }
+        let pid = shell::window_pid(h);
+        if pid == 0 { return; }
+        let fg = unsafe { GetForegroundWindow() };
+        let foreground = [fg, unsafe { GetAncestor(fg, GA_ROOTOWNER) }];
+        let changed = self.items.iter_mut().any(|it| it.remember_flash((h, pid), foreground));
+        self.badge_changed(changed);
     }
 
     // -------------------------------------------------------------- input
@@ -2410,6 +2938,10 @@ impl Dock {
     fn controls(&self) -> Option<controls::Layout> {
         if self.edge().vertical() || self.fullscreen {return None;}
         let rest=(self.win_w-self.width(|_|1.))*0.5-self.along_pad();
+        self.controls_with_margin(rest)
+    }
+
+    fn controls_with_margin(&self, rest:f64) -> Option<controls::Layout> {
         let zoom=self.profile.zoom.unwrap_or(self.cfg.magnify);
         // Keep both groups fixed even when an end icon is magnified.
         let reserve=self.b()*(1.13*(zoom-1.).max(0.)+0.65);
@@ -2421,25 +2953,29 @@ impl Dock {
             .map(|l|l.expanded(self.panels.media.is_some()).extend(self.panels.wing()).lift(self.panels.lift()))
     }
 
-    fn music_clock(&mut self, active:bool) {
-        if active==self.panels.beat_timer {return;}
+    fn music_clock(&mut self, period_ms: u32) {
+        if period_ms == self.panels.beat_period_ms { return; }
         unsafe {
-            if active {
-                self.panels.beat_timer=SetTimer(self.hwnd,TIMER_MUSIC,62,None)!=0;
-            } else {
-                let _=KillTimer(self.hwnd,TIMER_MUSIC);
-                self.panels.beat_timer=false;
+            if period_ms != 0 && SetTimer(self.hwnd, TIMER_MUSIC, period_ms, None) != 0 {
+                self.panels.beat_period_ms = period_ms;
+                return;
             }
+            let _ = KillTimer(self.hwnd,TIMER_MUSIC);
+            self.panels.beat_period_ms = 0;
         }
     }
 
     fn control_at(&self,p:(f64,f64))->Option<controls::Button> {
         if self.hide>0.1 || self.hidden || self.dragging {return None;}
         let (dx,dy)=self.slide_offset();
-        let l=self.controls()?;
-        if self.panels.media.as_ref().is_some_and(|m|crate::widget_data::netease(&m.source))
-            && l.over_heart(p.0-dx,p.1-dy) {return Some(controls::Button::Heart)}
-        l.hit(p.0-dx,p.1-dy).filter(|&b|{
+        self.control_hit(self.controls()?,p.0-dx,p.1-dy)
+    }
+
+    fn control_hit(&self,l:controls::Layout,x:f64,y:f64)->Option<controls::Button> {
+        if l.over_heart(x,y) && self.panels.media.as_ref().is_some_and(|m|crate::widget_data::netease(&m.source)) {
+            return Some(controls::Button::Heart)
+        }
+        l.hit(x,y).filter(|&b|{
             let index=b as u8;
             index>=3 || self.panels.media.as_ref().is_some_and(|m|m.can(index))
         })
@@ -2483,6 +3019,7 @@ impl Dock {
     }
 
     fn on_down(&mut self) {
+        self.pressed_foreground = unsafe { GetForegroundWindow() };
         previews_hide();
         let p = self.cursor();
         self.press_pt = p;
@@ -2511,13 +3048,12 @@ impl Dock {
     }
 
     /// Called every frame while an item is pressed: start a drag, follow it, reorder pinned items.
-    fn track_drag(&mut self) {
+    fn track_drag(&mut self, (mx,my):(f64,f64)) {
         let Some(key) = self.pressed.clone() else { return };
         let Some(from) = self.index_of(&key) else {
             self.cancel_press();
             return;
         };
-        let (mx,my)=self.cursor();
         self.drag_to(&key,from,mx,my);
     }
     fn drag_to(&mut self,key:&str,from:usize,mx:f64,my:f64){
@@ -2561,6 +3097,15 @@ impl Dock {
     }
 
     fn on_up(&mut self) -> Option<Act> {
+        if self.pressed.is_some() {
+            // 低帧率时最后一段拖动可能落在两帧之间。未显示过移除反馈的拖出只能取消。
+            let removing = self.dragging && self.drag_out;
+            self.track_drag(self.cursor());
+            if self.drag_out && !removing {
+                self.cancel_press();
+                return None;
+            }
+        }
         self.drag_origin=None;
         unsafe {
             if windows::Win32::UI::Input::KeyboardAndMouse::GetCapture()==self.hwnd {
@@ -2739,29 +3284,22 @@ impl Dock {
             crate::genie::minimize_all(&wins);
             return None;
         }
+        let wins: Vec<_> = it.wins.iter().filter(|w| shell::dock_target(w.hwnd, w.pid)).map(|w| w.hwnd).collect();
+        if wins.is_empty() { return None; }
         let mut fg = unsafe { GetForegroundWindow() };
         if shell::window_pid(fg) == std::process::id() {
             fg = self.last_app;
         }
         // a just-minimized last window can still be "foreground" while iconic: that one wants restoring
-        if !unsafe { IsIconic(fg) }.as_bool() && it.wins.iter().any(|w| w.hwnd == fg) {
-            // the app is in front and has more windows: the click goes to the next one, round and round (one
-            // that is minimized comes out of the icon); "Minimize All" is in the menu
-            if self.cfg.click_cycles && it.wins.len() >= 2 {
-                let alive = |h: isize| unsafe { IsWindow(HWND(h as *mut _)) }.as_bool();
-                if let Some(next) = next_in_ring(&it.ring, fg.0 as isize, alive).map(|h| HWND(h as *mut _)) {
-                    if unsafe { IsIconic(next) }.as_bool() {
-                        return Some(Act::Restore { front: next, minimized: vec![next] });
-                    }
-                    shell::activate(next);
-                    return None;
-                }
+        if wins.contains(&fg) && !unsafe { IsIconic(fg) }.as_bool() {
+            if let Some(next) = foreground_selection(self.pressed_foreground, fg, &wins, &it.ring, self.cfg.click_cycles) {
+                let window = it.wins.iter().find(|w| w.hwnd == next)?;
+                return select_window(next, window.pid);
             }
-            return Some(Act::DockClick { front: fg, wins: it.wins.iter().map(|w| w.hwnd).collect(), active: true });
+            return Some(Act::DockClick { front: fg, wins, active: true });
         }
-        let minimized: Vec<HWND> = it.wins.iter().map(|w| w.hwnd).filter(|&h| unsafe { IsIconic(h) }.as_bool()).collect();
-        let front = minimized.first().copied().unwrap_or(it.wins[0].hwnd);
-        Some(Act::DockClick { front, wins: it.wins.iter().map(|w| w.hwnd).collect(), active: false })
+        let front = wins.iter().copied().find(|&h| unsafe { IsIconic(h).as_bool() }).unwrap_or(wins[0]);
+        Some(Act::DockClick { front, wins, active: false })
     }
 
     /// Screen rect (DIPs) of the dock icon that owns a window, for the genie to aim at.
@@ -2865,7 +3403,7 @@ impl Dock {
             Launchpad,
             OpenTrash,
             EmptyTrash,
-            Activate(HWND),
+            Activate(HWND, u32),
             Launch,
             NewWindow,
             ShowAll,
@@ -2931,7 +3469,7 @@ impl Dock {
                 } else {
                     for w in it.wins.iter().take(12) {
                         let t: String = if w.title.chars().count() > 48 { w.title.chars().take(47).chain(Some('…')).collect() } else { w.title.clone() };
-                        add(Entry::named(t), Some(Do::Activate(w.hwnd)));
+                        add(Entry::named(t), Some(Do::Activate(w.hwnd, w.pid)));
                     }
                     if it.running() {
                         add(Entry::Sep, None);
@@ -3007,10 +3545,7 @@ impl Dock {
                 // the full ↔ empty icon arrives with the next refresh
                 shell_tiles_stale();
             }
-            Do::Activate(h) if unsafe { IsIconic(h) }.as_bool() => {
-                return Some(Act::Restore { front: h, minimized: vec![h] });
-            }
-            Do::Activate(h) => shell::activate(h),
+            Do::Activate(h, pid) => return select_window(h, pid),
             Do::FolderStack => self.downloads_menu(i),
             Do::Launch => {
                 if self.items[i].launch.as_deref() == Some(APPS_ITEM) {
@@ -3025,19 +3560,17 @@ impl Dock {
             }
             Do::NewWindow => self.open_new_window(i),
             Do::ShowAll => {
-                // the ones on screen come up together, in the order they are in; minimized ones follow out of the icon
-                let wins: Vec<HWND> = self.items[i].wins.iter().map(|w| w.hwnd).collect();
-                let iconic = |h: &HWND| unsafe { IsIconic(*h) }.as_bool();
-                for h in wins.iter().rev().filter(|h| !iconic(h)) {
-                    shell::raise(*h);
+                let mut visible = Vec::new();
+                let mut minimized = Vec::new();
+                for w in &self.items[i].wins {
+                    if !shell::dock_target(w.hwnd, w.pid) { continue; }
+                    if unsafe { IsIconic(w.hwnd) }.as_bool() {
+                        minimized.push(w.hwnd);
+                    } else {
+                        visible.push((w.hwnd, w.pid));
+                    }
                 }
-                let minimized: Vec<HWND> = wins.iter().copied().filter(iconic).collect();
-                let front = wins.iter().copied().find(|h| !iconic(h)).or(minimized.first().copied())?;
-                if minimized.is_empty() {
-                    shell::activate(front);
-                    return None;
-                }
-                return Some(Act::Restore { front, minimized });
+                return show_all_windows(&visible, minimized, place_group_member);
             }
             Do::MinimizeAll => {
                 let wins: Vec<HWND> = self.items[i].wins.iter().map(|w| w.hwnd).collect();
@@ -3121,12 +3654,12 @@ impl Dock {
             self.update_maximized(self.cached_maximized());
         }
         self.bd_last = self.clock.elapsed().as_secs_f64();
-        let Some(b) = self.backdrop.as_mut().filter(|_| self.cfg.live_glass) else { return };
-        if frames {
-            b.handled(false);
-        }
+        let Some(b) = self.backdrop.as_mut() else { return };
+        // 已合并的通知必须先回执。关闭实时玻璃时也要释放挂起位，避免重新开启后收不到窗口变化。
+        if frames { b.handled(false); }
+        if layout { b.handled(true); }
+        if !self.cfg.live_glass || self.hidden { return; }
         if layout {
-            b.handled(true);
             unsafe { SetTimer(self.hwnd, TIMER_BACKDROP_RECHECK, 100, None) };
         }
         // Explorer briefly uncovers unrelated windows while changing Z order.
@@ -3135,8 +3668,7 @@ impl Dock {
             unsafe {SetTimer(self.hwnd,TIMER_BACKDROP_RECHECK,180,None);}
             return;
         }
-        let ch = !self.hidden && b.update(b.region());
-        if ch {
+        if b.update(b.region()) {
             self.backdrop_gen += 1;
             self.wake();
         }
@@ -3164,6 +3696,7 @@ impl Dock {
         self.frame();
         let chosen = menu::popup(self.hwnd, entries, anchor, dpi);
         self.menu_up = false;
+        self.wake();
         chosen
     }
 
@@ -3298,16 +3831,49 @@ impl Dock {
 
     pub fn frame(&mut self) {self.frame_at(self.cursor())}
 
+    /// 手动隐藏和进入全屏时都要同步清掉计时器标志，否则再次显示后积雪不会继续恢复。
+    fn set_snow_timer(&mut self, active: bool) {
+        if active == self.snow.timer { return; }
+        self.snow.timer = unsafe {
+            if active {
+                SetTimer(self.hwnd, TIMER_SNOW, crate::dock_snow::GROW_MS, None) != 0
+            } else {
+                let _ = KillTimer(self.hwnd, TIMER_SNOW);
+                false
+            }
+        };
+    }
+
+    /// 分开统计工作循环和真正产生新画面的提交，主屏与副屏以本次枚举序号区分。
+    pub fn advance_if_due(&mut self, frames: &mut crate::frame_pacing::Frames, index: usize) {
+        if !self.awake || !frames.dock_due(self.hwnd, self.display.id, self.next_action) { return; }
+        let start = crate::frame_stats::now_us();
+        let previous = self.last_paint;
+        self.next_action = None;
+        self.frame();
+        if self.awake {
+            if let Some(deadline) = self.next_action { frames.wake_by(deadline); }
+        }
+        if start != 0 {
+            crate::frame_stats::since("dock_work", index, start);
+            self.ticks.tick("dock_tick_gap", index);
+            if previous != self.last_paint {
+                self.submissions.tick("dock_submit_gap", index);
+                crate::frame_stats::since("dock_wake_to_submit", index, std::mem::take(&mut self.wake_us));
+            }
+        }
+    }
+
     fn frame_at(&mut self,(mx,my):(f64,f64)) {
         if self.hidden {
             self.awake = false;
             return;
         }
         if self.pressed.is_some() {
-            self.track_drag();
+            self.track_drag((mx,my));
         }
         let t = self.clock.elapsed().as_secs_f64();
-        let dt = (t - self.last_t).clamp(0.0, 0.05);
+        let dt = motion_elapsed(t - self.last_t, || crate::frame_pacing::screen_interval(self.display.id));
         self.last_t = t;
         let now = Instant::now();
 
@@ -3316,14 +3882,24 @@ impl Dock {
         let side = edge.vertical();
         let span = if side { self.win_h } else { self.win_w };
         let pointer = self.along(mx, my);
-        self.control_hover=self.control_at((mx,my));
-        let pointer_panel=self.controls().filter(|_|self.hide<0.1 && !self.hidden && !self.dragging)
-            .and_then(|l|{let (dx,dy)=self.slide_offset();l.light_at(mx-dx,my-dy)});
-        self.panels.point(pointer_panel);
+        // 播放器出现或退出会改变可点击区域。先取本帧数据，临时放大图标不会取消订阅。
+        self.panels.sync(self.hwnd,!side && !self.fullscreen && self.win_w>=360.);
+        // 一次采样共用上个可见帧的几何，避免分别为命中、光效和停留遍历整个图标列表。
+        let icons_width = self.width(|_| 1.0);
+        let rest_w = icons_width + self.along_pad() * 2.0;
+        let controls=if !side && !self.fullscreen && self.hide<=0.1 && !self.dragging {
+            self.controls_with_margin((self.win_w-icons_width)*0.5-self.along_pad())
+        } else {None};
         let (sx,sy)=self.slide_offset();
-        self.panels.proximity(self.controls().filter(|_|!self.cfg.reduce_motion && self.hide<0.1 && !self.hidden && !self.dragging),mx-sx,my-sy);
-        self.panels.inside=self.hide<0.1 && !self.hidden && !self.dragging
-            && self.controls().is_some_and(|l|l.over_song(mx-sx,my-sy));
+        let (cx,cy)=(mx-sx,my-sy);
+        self.control_hover=controls.and_then(|l|self.control_hit(l,cx,cy));
+        let active_controls=controls.filter(|_|self.hide<0.1);
+        let pointer_panel=active_controls.and_then(|l|l.light_at(cx,cy));
+        // 玻璃边缘和正在展开的快捷区还不能点击，但指针在其上时不应收起程序坞。
+        let over_controls = pointer_panel.is_some() || self.control_hover.is_some() || self.control_press.is_some();
+        self.panels.point(pointer_panel);
+        self.panels.proximity(active_controls.filter(|_|!self.cfg.reduce_motion),cx,cy);
+        self.panels.inside=active_controls.is_some_and(|l|l.over_song(cx,cy));
         let plate_bottom = self.win_h - self.bottom_gap();
         let plate_top = plate_bottom - plate_h;
         let tallest = self.items.iter().map(|i| i.size).fold(b, f64::max);
@@ -3347,20 +3923,20 @@ impl Dock {
         let kh = self.cfg.ease(dt, 13.0+8.*boost, self.cfg.hide_speed);
         // up over a full-screen app, the dock slides away again like an auto-hiding one, whatever the setting
         let slides = self.slides_away() || self.fullscreen;
-        let mut show = true;
-        if slides {
-            if hovering || self.panels.inside || self.control_hover.is_some() || self.control_press.is_some() || self.dragging || self.pressed.is_some() || self.at_bottom_edge() || previews_open() {
-                self.last_near = now;
-            }
-            // linger a moment after the pointer leaves, like macOS
-            show = (now < self.peek_until && !self.fullscreen) || now_secs(now, self.last_near) < self.cfg.hide_delay_ms / 1000.0;
-            self.hide = approach(self.hide, if show { 0.0 } else { 1.0 }, kh);
+        let (show,hide_at) = if slides {
+            let preview = previews_open();
+            let near = hovering || over_controls
+                || self.dragging || self.pressed.is_some() || preview || self.at_bottom_edge();
+            self.auto_hide.visibility(now, near, self.cfg.hide_delay_ms,
+                (!self.fullscreen).then_some(self.peek_until))
         } else {
-            self.hide = approach(self.hide, 0.0, kh);
-        }
+            self.auto_hide.held = false;
+            (true,None)
+        };
+        let hide_target = if show { 0.0 } else { 1.0 };
+        self.hide = approach(self.hide, hide_target, kh);
 
         // magnification targets come from the resting layout so they don't feed back on themselves
-        let rest_w = self.width(|_| 1.0) + self.along_pad() * 2.0;
         let mut x = (span - rest_w) / 2.0 + self.along_pad();
         let r = (b + gap) * 3.;
         let mut shift = 0.0;
@@ -3398,10 +3974,8 @@ impl Dock {
         let steps=if sweep==0. {1} else {(dt*240.).ceil().clamp(1.,12.) as usize};
         let sub=dt/steps as f64;
         let substep=if steps==1 {step} else {(sub,omega,(-omega*sub).exp())};
-        let mut settled = sweep==0. && !self.dragging && self.pressed.is_none()
+        let mut settled = sweep==0. && self.label_hold==0. && !self.dragging && self.pressed.is_none()
             && self.glint_power==light_goal && (!lit || self.glint==Some(pointer));
-        let fg = unsafe { GetForegroundWindow() };
-        let fg_root = unsafe { GetAncestor(fg, GA_ROOTOWNER) };
         for it in &mut self.items {
             if it.sep_before {
                 x += gap + 1.0;
@@ -3429,16 +4003,7 @@ impl Dock {
             it.scale=scale.clamp(1.,mag.max(1.));
             it.presence = glide(it.presence, if it.leaving {0.} else {1.},
                 &mut it.presence_velocity, presence_step).clamp(0.,1.);
-            if it.attention {
-                // stop once the user goes to the app (or its windows are gone), or after a few bounces like macOS
-                // does for a request, unless set to keep going until the app is opened (#32)
-                let timed_out = !self.cfg.attention_repeat && it.attention_started.elapsed().as_secs_f64() > ATTENTION_CYCLE * 5.0;
-                // a dialog of the app in front counts as the app (it is left out of `wins`)
-                if it.wins.is_empty() || it.wins.iter().any(|w| w.hwnd == fg || w.hwnd == fg_root) || timed_out {
-                    it.attention = false;
-                }
-            }
-            if it.scale != target || (it.presence != if it.leaving {0.} else {1.}) || (it.launching && self.cfg.launch_bounce) || it.attention || it.bounce_t > 0.0 {
+            if it.scale != target || (it.presence != if it.leaving {0.} else {1.}) || (it.launching && self.cfg.launch_bounce) || it.bounce_t > 0.0 {
                 settled = false;
             }
         }
@@ -3458,13 +4023,10 @@ impl Dock {
         self.focus_shift = glide(self.focus_shift, goal, &mut self.focus_velocity, step).clamp(-room, room);
         settled &= self.focus_shift == goal;
         self.plate_left = margin + self.focus_shift;
-        // A temporary change in magnification must not drop the player subscription.
-        let wants_music=!self.edge().vertical() && !self.fullscreen && self.win_w>=360.;
-        self.panels.sync(self.hwnd,wants_music);
-        let animate_music=!self.cfg.reduce_motion && !self.hidden && self.hide<0.1
-            && self.controls().is_some_and(|l|l.wave_visible())
-            && self.panels.media.as_ref().is_some_and(|s|s.playing);
-        self.music_clock(animate_music);
+        let playing=self.hide<0.1 && self.panels.media.as_ref().is_some_and(|s|s.playing);
+        let animate_music=playing && !self.cfg.reduce_motion
+            && self.controls().is_some_and(|l|l.wave_visible());
+        self.music_clock(music_interval_ms(animate_music,playing && self.panels.inside,self.cfg.animation_fps));
         let beat=if animate_music {(t*16.) as u64}else{0};
         self.panels.beat=beat;
         settled &= !self.panels.resize(self.cfg.right_actions,dt as f32,self.cfg.reduce_motion);
@@ -3497,21 +4059,12 @@ impl Dock {
                 settled &= !it.displaced;
             } else { it.x = x; }
             it.size = size;
-            if it.attention || it.attention_bounce {
-                let prev = it.bounce_t % ATTENTION_CYCLE;
-                it.bounce_t += dt;
-                it.attention_bounce = true;
-                let cur = it.bounce_t % ATTENTION_CYCLE;
-                if !it.attention && cur < prev {
-                    it.bounce_t = 0.0;
-                    it.attention_bounce = false;
-                }
-            } else if (it.launching && self.cfg.launch_bounce) || it.bounce_t > 0.0 {
+            if (it.launching && self.cfg.launch_bounce) || it.bounce_t > 0.0 {
                 let prev = it.bounce_t % LAUNCH_PERIOD;
                 // Once the window appears finish the current arc, without another hop.
-                it.bounce_t += dt * if it.launching || it.folder { 1. } else { 1.45 };
-                let cur = it.bounce_t % LAUNCH_PERIOD;
-                if !it.launching && cur < prev {
+                let elapsed = dt * if it.launching || it.folder { 1. } else { 1.45 };
+                it.bounce_t += elapsed;
+                if !it.launching && prev + elapsed >= LAUNCH_PERIOD {
                     it.bounce_t = 0.0;
                 }
             }
@@ -3575,14 +4128,12 @@ impl Dock {
             crate::dropfiles::set_zones(self.hwnd, zones);
         }
 
-        if self.cfg.attention_repeat && self.items.iter().any(|i| i.attention) {
-            self.peek(ATTENTION_CYCLE); // an auto-hidden dock stays up while an app waits, not bouncing out of sight
-        }
         if self.drag_files {
-            if !self.pin_drag {self.spring_tick();} // no fan while files are held: they could not be dropped on it
+            self.fan_hover=None;
+            if !self.pin_drag {self.spring_tick(now);} // no fan while files are held: they could not be dropped on it
         } else {
             self.spring = None;
-            self.fan_tick(plate_bottom);
+            self.fan_tick(now);
         }
         self.snow.weather(self.cfg.snowing() && !side,
             !side && !self.cfg.reduce_motion && self.cfg.precipitation=="weather",now);
@@ -3601,22 +4152,18 @@ impl Dock {
         }
         // growing back runs on a slow timer, so the dock can sleep in between
         let grow = self.snow.melting || (self.cfg.snowing() && !side && self.snow.growing());
-        if grow != self.snow.timer {
-            self.snow.timer = grow;
-            unsafe {
-                if grow {
-                    SetTimer(self.hwnd, TIMER_SNOW, crate::dock_snow::GROW_MS, None);
-                } else {
-                    let _ = KillTimer(self.hwnd, TIMER_SNOW);
-                }
-            }
-        }
-        let want = if !self.pin_drag && self.hovered.is_some() && self.label_hold==0. && !self.menu_up && !previews_open() { 1.0 } else { 0.0 };
-        self.label_alpha = approach(self.label_alpha, want, 1.0 - (-dt * 22.0).exp());
+        self.set_snow_timer(grow);
+        let preview_open = previews_open();
+        let want = if !self.pin_drag && self.hovered.is_some() && self.label_hold==0. && !self.menu_up && !preview_open { 1.0 } else { 0.0 };
+        self.label_alpha = approach(self.label_alpha, want, self.cfg.ease(dt,22.,1.));
         if self.label_alpha != want {
             settled = false;
         }
 
+        self.next_action = [hide_at, self.fan_hover.as_ref().and_then(|v| v.deadline),
+            self.spring.as_ref().and_then(|v| v.deadline),
+            self.panels.remaining_dwell().filter(|_| !self.cfg.reduce_motion).map(|left| now + left)]
+            .into_iter().flatten().min();
         self.render(plate_top, plate_bottom);
 
         // slid all the way out under a full-screen app: the window goes too, so nothing of ours is left over it
@@ -3624,14 +4171,17 @@ impl Dock {
             self.conceal();
             return;
         }
-        // nothing moving and the pointer is away: stop ticking until something wakes us
-        let peeking = now < self.peek_until && !self.fullscreen;
-        let hide_target = if slides && !peeking && now_secs(now, self.last_near) >= 0.35 { 1.0 } else { 0.0 };
-        if settled && self.hide == hide_target && !hovering && self.items.iter().all(|i| !i.leaving) {
-            self.awake = false; // sleep in GetMessage until the pointer, a timer or a launch wakes us
+        // 静止悬停也可以休眠。指针、播放节拍和后台数据的消息仍会唤醒主循环。
+        if settled && self.hide == hide_target && self.items.iter().all(|i| !i.leaving)
+            && self.sleep_until_next_action(hide_at) {
+            let hover=hovering || pointer_panel.is_some() || self.panels.edge_light()!=[0.;2];
+            let tracked=TRACKING.get()==self.hwnd.0 as isize;
+            let watch=PointerWatch::needed(self.auto_hide.held,hover,tracked,preview_open);
+            self.watch_resting_pointer(watch.then_some(PointerWatch{position:(mx,my),preview_open}));
             // No live window below this dock: the compositor already owns the
             // result. Discard full-width planes, keeping the small optical layer.
-            if !self.panels.beat_timer && (!self.cfg.live_glass || !self.backdrop.as_ref().is_some_and(|b| b.has_pixels())) {
+            if !hovering && !over_controls && self.panels.beat_period_ms==0
+                && (!self.cfg.live_glass || !self.backdrop.as_ref().is_some_and(|b| b.has_pixels())) {
                 self.surface = None;
                 self.over = None;
                 self.behind = None;
@@ -3643,25 +4193,13 @@ impl Dock {
     /// Spring loading, as the Windows taskbar and macOS do: files held over a running app's icon for a moment
     /// bring its front window up (out of the icon if minimized), so they can be dropped into it. Raised, not
     /// activated: the drag's source keeps the focus until the drop. Once per stay on the icon.
-    fn spring_tick(&mut self) {
+    fn spring_tick(&mut self, now: Instant) {
         let cand = self.hovered.filter(|&i| !self.items[i].leaving && !self.items[i].wins.is_empty());
         let Some(i) = cand else {
             self.spring = None;
             return;
         };
-        let key = self.items[i].key.clone();
-        match &mut self.spring {
-            Some((k, since, done)) if *k == key => {
-                if *done || since.elapsed().as_secs_f64() < SPRING_DWELL {
-                    return;
-                }
-                *done = true;
-            }
-            _ => {
-                self.spring = Some((key, Instant::now(), false));
-                return;
-            }
-        }
+        if !Dwell::ready(&mut self.spring, &self.items[i].key, now, SPRING_DWELL) {return;}
         // the app's windows are in z-order: the first one on screen, else the last one used
         let wins = &self.items[i].wins;
         let h = wins.iter().find(|w| unsafe { !IsIconic(w.hwnd).as_bool() }).unwrap_or(&wins[0]).hwnd;
@@ -3669,7 +4207,7 @@ impl Dock {
     }
 
     /// Rest on an app with two or more windows and they fan out above its icon (once per visit).
-    fn fan_tick(&mut self, _plate_bottom: f64) {
+    fn fan_tick(&mut self, now: Instant) {
         let cand = self
             .hovered
             .filter(|_| self.cfg.window_fan && !self.menu_up && !self.dragging && self.pressed.is_none() && self.hide < 0.05)
@@ -3678,19 +4216,7 @@ impl Dock {
             self.fan_hover = None;
             return;
         };
-        let key = self.items[i].key.clone();
-        match &mut self.fan_hover {
-            Some((k, since, done)) if *k == key => {
-                if *done || since.elapsed().as_secs_f64() < FAN_DWELL {
-                    return;
-                }
-                *done = true;
-            }
-            _ => {
-                self.fan_hover = Some((key, Instant::now(), false));
-                return;
-            }
-        }
+        if !Dwell::ready(&mut self.fan_hover, &self.items[i].key, now, FAN_DWELL) {return;}
         let it = &self.items[i];
         // the picker, unless its thread is not running (then the fan, rather than nothing)
         let picker = self.cfg.window_preview != "fan" && crate::picker::running();
@@ -3706,10 +4232,13 @@ impl Dock {
             right: ((sx + ox + w) * d).round() as i32,
             bottom: ((sy + oy + h) * d).round() as i32,
         };
-        let mut wins: Vec<(isize, String)> = it.wins.iter().map(|w| (w.hwnd.0 as isize, w.title.clone())).collect();
+        let preview = crate::fan::next_preview();
+        let mut wins: Vec<_> = it.wins.iter().map(|w| {
+            (crate::fan::Target { hwnd: w.hwnd.0 as isize, pid: w.pid, preview }, w.title.clone())
+        }).collect();
         if picker {
             // in the order the windows turned up, so each keeps its place from one look to the next
-            wins.sort_by_key(|w| it.ring.iter().position(|h| *h == w.0).unwrap_or(usize::MAX));
+            wins.sort_by_key(|(target, _)| it.ring.iter().position(|h| *h == target.hwnd).unwrap_or(usize::MAX));
         }
         let request = crate::fan::Request {
             key: it.key.clone(),
@@ -3735,21 +4264,24 @@ impl Dock {
         }
     }
 
-    fn frame_key(&self, plate_top: f64, plate_bottom: f64, win_x: f64, win_y: f64, slide: f64, px: (u32, u32)) -> Vec<u64> {
+    fn prepare_frame_key(&mut self, plate_top: f64, plate_bottom: f64, win_x: f64, win_y: f64, slide: f64, px: (u32, u32)) {
         let f = |v: f64| v.to_bits();
-        let mut k = vec![
+        let k = &mut self.frame_scratch;
+        k.clear();
+        k.reserve(31 + 9 * self.items.len());
+        k.extend([
             px.0 as u64, px.1 as u64, f(win_x), f(win_y), f(slide), f(plate_top), f(plate_bottom), f(self.plate_left),
             self.glint.map_or(u64::MAX,f), f(self.glint_power), f(self.plate_w), f(self.seps.iter().sum::<f64>() + self.seps.len() as f64 * 1e5), f(self.label_alpha), f(self.label_at.0), f(self.label_at.1),
             self.hovered.map_or(u64::MAX, |h| h as u64),
             self.label.as_ref().map_or(0, |l| l.1.data().as_ptr() as u64),
             self.frost.as_ref().map_or(0, |p| p.data().as_ptr() as u64),
             self.dragging as u64 | (self.drag_out as u64) << 1, f(self.drag_x),
-        ];
+        ]);
         for it in &self.items {
             let pressed = self.pressed.as_deref() == Some(it.key.as_str());
             k.extend([
                 f(it.x), f(it.size), f(it.presence), f(it.dot), f(it.dots), f(it.bounce_t),
-                it.attention_bounce as u64 | (pressed as u64) << 1 | (it.badge as u64) << 2,
+                it.flash_dot() as u64 | (pressed as u64) << 1 | (it.badge as u64) << 2,
                 it.icon.as_ref().map_or(0, |i| Rc::as_ptr(i) as u64),
                 it.badge_text.as_ref().map_or(0, |t| t.1.data().as_ptr() as u64),
             ]);
@@ -3760,14 +4292,16 @@ impl Dock {
         k.push(self.fullscreen as u64);
         k.push((self.cfg.snowing() || self.snow.melting) as u64);
         k.push(self.snow.gen);
+        // 首次升起或完全收回会改变背后采样的高度，先重建底图，再局部更新中间帧。
+        k.push((self.panels.lift()>0.) as u64);
         // A colour change or a transfer across a gap redraws glass, not icons.
         k.push(u32::from_le_bytes(self.panels.ambient()) as u64);
-        k.extend(self.panels.edge_light().map(|v|(v*128.).round() as u64));
+        // 肩部折射与高光都按连续强度绘制，不能把终态和上一帧量化成相同的局部刷新键。
+        k.extend(self.panels.edge_light().map(|strength| u64::from(strength.to_bits())));
         // Keep the beat separate from user interaction in the control cache.
         k.push(self.panels.revision.wrapping_mul(0x9E3779B97F4A7C15).wrapping_add(self.panels.beat));
         k.push(self.snow.flight);
         k.push(self.backdrop_gen); // Last six values do not affect the cached icons.
-        k
     }
 
     fn width(&self, scale: impl Fn(&Item) -> f64) -> f64 {
@@ -3798,13 +4332,23 @@ impl Dock {
                 let font = Font { face: gfx::ui_face(), px: (14.0 * dpi).round() as i32, weight: 400 };
                 self.label = gfx::smooth_text(name, font).map(|p| (name.to_string(), p));
             }
+            // Key the position we are about to paint. Recording the previous
+            // position forced one extra full frame after the pointer stopped.
+            if let Some((_, txt)) = &self.label {
+                let (ix, iy) = self.icon_xy(item.x, item.size, 0.0);
+                self.label_at = hover_label_box(
+                    self.edge(), (self.win_w, self.win_h), (ix, iy, item.size, item.wide),
+                    (txt.width() as f64 / dpi + 22.0, txt.height() as f64 / dpi + 10.0),
+                );
+            }
         }
         // badge numbers, rasterized at the largest size they get drawn at
         let b = self.b();
         let badge_h = b * 0.38;
+        let draw_badges = badges_visible(&self.cfg, self.hide);
         let badge_px = (badge_h * 0.64 * dpi * self.profile.zoom.unwrap_or(self.cfg.magnify)).round() as i32;
         for it in &mut self.items {
-            if it.badge > 0 && it.badge_text.as_ref().map(|t| t.0) != Some(it.badge) {
+            if draw_badges && it.badge > 0 && it.badge_text.as_ref().map(|t| t.0) != Some(it.badge) {
                 let s = if it.badge > 999 { "999+".to_string() } else { it.badge.to_string() };
                 it.badge_text = gfx::text_ex(&s, Font { face: gfx::ui_face(), px: badge_px.max(6), weight: 600 }, (255, 255, 255)).map(|p| (it.badge, p));
             }
@@ -3812,35 +4356,37 @@ impl Dock {
 
         let (win_x, win_y) = (self.win_x(), self.win_y());
         let slide = self.slide();
-        let pressed_key = self.pressed.clone();
 
         // Re-rendering the plate costs ~10 ms of CPU on battery; when nothing it depends on has changed
         // (pointer resting on the dock, or the dock awake only because something else animates), skip it.
-        let key = self.frame_key(plate_top, plate_bottom, win_x, win_y, slide, (pw, ph));
-        if !self.drawn.is_empty() && key == self.drawn {
+        self.prepare_frame_key(plate_top, plate_bottom, win_x, win_y, slide, (pw, ph));
+        let key = &self.frame_scratch;
+        if key == &self.drawn {
             return;
         }
         // only what is behind the plate changed: keep the icon layer, redraw just the glass under it
         let mut only_backdrop = self.over.is_some() && key.len() == self.drawn.len() && key[..key.len() - 6] == self.drawn[..key.len() - 6];
-        if self.surface.as_ref().map(|s| (s.w,s.h))!=Some((pw,ph)){
+        let has_previous_surface=self.surface.as_ref().is_some_and(|s| (s.w,s.h)==(pw,ph));
+        if !has_previous_surface {
             self.surface=Surface::new(pw.max(1),ph.max(1));
             if self.surface.is_none(){self.drawn.clear();return;}
         }
         let rev=key.len()-3;
-        if self.drawn.len()==key.len() && self.drawn[..rev]==key[..rev]
+        if has_previous_surface && !self.dragging && self.drawn.len()==key.len() && self.drawn[..rev]==key[..rev]
             && self.drawn[rev+1..]==key[rev+1..] && !self.cfg.snowing() && !self.snow.melting
             && self.hide==0. && self.hovered.is_none() && self.label_alpha==0. {
             if let (Some(layout),Some(sf))=(self.controls(),self.surface.as_mut()) {
                 let scene=self.behind.as_ref().map(|c|(&c.3,(win_x*dpi).round() as f32-c.0.left as f32,
                     (win_y*dpi).round() as f32-c.0.top as f32));
                 if self.panels.refresh_controls(layout,sf,self.hwnd,dpi as f32,scene,self.backdrop_gen,self.cfg.dock_tint_rgba(self.system_dark)) {
-                    self.drawn=key;
+                    self.last_paint=Instant::now();
+                    std::mem::swap(&mut self.drawn, &mut self.frame_scratch);
                     return;
                 }
             }
         }
         self.last_paint = Instant::now();
-        self.drawn = key;
+        std::mem::swap(&mut self.drawn, &mut self.frame_scratch);
         let edge = self.edge();
         let vertical = edge.vertical();
         let (sox, soy) = self.slide_offset();
@@ -3901,9 +4447,9 @@ impl Dock {
             let glass_id = self.glass.as_ref().map_or(0, |g| g.data().as_ptr() as usize);
             let cached = self.behind.as_ref().is_some_and(|c| c.0 == region && c.1 == self.backdrop_gen && c.2 == glass_id)
                 && self.backdrop.as_ref().filter(|_| self.cfg.live_glass).is_none_or(|b| b.region() == region);
-            if !cached {
-                self.behind = None;
-            }
+            let previous = if cached { None } else {
+                self.behind.take().filter(|c| c.0 == region).map(|c| c.3)
+            };
             let fresh = if cached { None } else { self.glass.as_ref().and_then(|g| {
                 if self.wall_strip.as_ref().is_none_or(|w| w.0 != region || w.1 != glass_id) {
                     let mut strip = Pixmap::new((region.right - region.left).max(1) as u32, (region.bottom - region.top).max(1) as u32)?;
@@ -3914,7 +4460,7 @@ impl Dock {
                     );
                     self.wall_strip = Some((region, glass_id, strip));
                 }
-                let mut comp = self.wall_strip.as_ref()?.2.clone();
+                let mut comp = reset_composite(&self.wall_strip.as_ref()?.2, previous);
                 if let Some(b) = self.backdrop.as_mut().filter(|_| self.cfg.live_glass) {
                     if self.hidden {
                         b.clear();
@@ -4122,7 +4668,8 @@ impl Dock {
         }
 
         // the dragged icon is drawn last so it floats over its neighbours
-        let last=pressed_key.as_ref().and_then(|k|self.items.iter().position(|i| &i.key==k));
+        let pressed_key = self.pressed.as_deref();
+        let last = pressed_key.and_then(|k| self.items.iter().position(|i| i.key == k));
         let order=(0..self.items.len()).filter(|&i| Some(i)!=last).chain(last);
         let mut badges_to_draw = Vec::new();
         // Explicit festive mode retains coloured lights; automatic weather
@@ -4133,18 +4680,8 @@ impl Dock {
             if it.size < 0.5 {
                 continue;
             }
-            let is_pressed = pressed_key.as_deref() == Some(it.key.as_str());
-            let bounce = {
-                // same as bounce_of, inlined: self is partly borrowed
-                if it.attention_bounce {
-                    let cur = it.bounce_t % ATTENTION_CYCLE;
-                    if cur < ATTENTION_HOP { b * 0.9 * (std::f64::consts::PI * cur / ATTENTION_HOP).sin() } else { 0.0 }
-                } else if it.bounce_t > 0.0 {
-                    b * launch_height(it.bounce_t)
-                } else {
-                    0.0
-                }
-            };
+            let is_pressed = pressed_key == Some(it.key.as_str());
+            let bounce = if it.bounce_t > 0.0 { b * launch_height(it.bounce_t) } else { 0.0 };
             let along = if is_pressed && self.dragging { self.drag_x - it.size / 2.0 } else { it.x };
             let (ix, iy) = icon_at(along, it.size, bounce);
             let opacity = if is_pressed {
@@ -4162,7 +4699,8 @@ impl Dock {
                     ((it.size / dh) as f32, 0.0, 0.0)
                 };
                 if !vertical && it.wide<=1. && !(is_pressed && self.dragging) && it.size>=8. {
-                    let color=gfx::icon_reflection(ic);
+                    let color=it.sample.as_ref().filter(|sample|sample.source.as_ptr()==Rc::as_ptr(ic))
+                        .map_or_else(||gfx::icon_reflection(ic),|sample|sample.reflection);
                     let mut foot=Point::from_xy((ix+it.size*0.5) as f32,(ply+plh-icon_pad(edge)-it.size*0.045) as f32);
                     base.map_point(&mut foot);
                     gfx::icon_contact(&mut pm,(foot.x,foot.y),(it.size*dpi) as f32,color,
@@ -4210,7 +4748,7 @@ impl Dock {
                     pm.fill_path(&c, &paint, FillRule::Winding, base, None);
                 }
             }
-            if it.badge > 0 {
+            if draw_badges && (it.badge > 0 || it.flash_dot()) {
                 badges_to_draw.push((idx, ix, iy, opacity));
             }
         }
@@ -4218,11 +4756,13 @@ impl Dock {
         // badges over every icon (a neighbour's corner overlaps them), under the label
         for (idx, ix, iy, op) in badges_to_draw {
             let it = &self.items[idx];
-            let Some((_, txt)) = &it.badge_text else { continue };
+            let text = it.badge_text.as_ref().filter(|(n, _)| *n == it.badge).map(|(_, txt)| txt);
             let s = it.size / b; // scaled with the icon
-            let h = badge_h * s;
+            let h = if text.is_some() { badge_h * s } else { it.size * 0.22 };
             let text_scale = s / self.profile.zoom.unwrap_or(self.cfg.magnify); // text was rasterized for the fully magnified size
-            let (tw, th) = (txt.width() as f64 / dpi * text_scale, txt.height() as f64 / dpi * text_scale);
+            let (tw, th) = text.map_or((0., 0.), |txt| {
+                (txt.width() as f64 / dpi * text_scale, txt.height() as f64 / dpi * text_scale)
+            });
             let bw = (tw + 2.0 * 0.26 * h).max(h);
             let bx = ix + it.size * 0.94 - bw * 0.72;
             let by = iy + it.size * 0.05 - h * 0.32;
@@ -4237,6 +4777,7 @@ impl Dock {
                 paint.set_color(Color::from_rgba8(0x30, 0x3B, 0xFF, (255.0 * op) as u8)); // macOS system red
                 pm.fill_path(&pill, &paint, FillRule::Winding, base, None);
             }
+            let Some(txt) = text else { continue };
             let tx = bx + (bw - tw) / 2.0;
             let ty = by + (h - th) / 2.0 - h * 0.02;
             let k = (text_scale / dpi) as f32; // pixmap pixels → DIPs, then to the badge's scale
@@ -4245,26 +4786,7 @@ impl Dock {
             pm.draw_pixmap(0, 0, txt.as_ref(), &pp, tf, None);
         }
 
-        // tooltip label above the hovered icon; fades out where it was
-        if let (Some(i), Some((_, txt))) = (self.hovered.filter(|_|self.label_hold==0.), &self.label) {
-            let it = &self.items[i];
-            let (lw, lh) = (txt.width() as f64 / dpi + 22.0, txt.height() as f64 / dpi + 10.0);
-            let (ix, iy) = icon_at(it.x, it.size, 0.0);
-            self.label_at = match edge {
-                DockEdge::Bottom => {
-                    let lx = (it.x + it.size * it.wide / 2.0 - lw / 2.0).clamp(4.0, (self.win_w - lw - 4.0).max(4.0));
-                    (lx, iy - lh - 10.0, lw, lh)
-                }
-                DockEdge::Left => {
-                    let ly = (it.x + it.size / 2.0 - lh / 2.0).clamp(4.0, (self.win_h - lh - 4.0).max(4.0));
-                    ((ix + it.size + 10.0).min((self.win_w - lw - 4.0).max(4.0)), ly, lw, lh)
-                }
-                DockEdge::Right => {
-                    let ly = (it.x + it.size / 2.0 - lh / 2.0).clamp(4.0, (self.win_h - lh - 4.0).max(4.0));
-                    ((ix - lw - 10.0).max(4.0), ly, lw, lh)
-                }
-            };
-        }
+        // Keep the last hover position while the tooltip fades out.
         if self.label_alpha > 0.01 {
             if let Some((_, txt)) = &self.label {
                 let (lx, ly, lw, lh) = self.label_at;
@@ -4313,13 +4835,22 @@ impl Dock {
         if !h.0.is_null() {
             self.last_app = h;
             if (self.library_launch.is_some() || self.items.iter().any(|it|it.launching)) && shell::window_pid(h)!=std::process::id(){self.refresh(false);}
-            self.update_badges();
+            self.update_badges_for(h);
         }
     }
 
     pub fn handle(&mut self, e: DockEv) -> Option<Act> {
+        if matches!(e, DockEv::Down | DockEv::Up | DockEv::CancelPress | DockEv::DragFiles(..)) {
+            self.next_action = Some(Instant::now());
+        }
         match e {
             DockEv::Wake => self.wake(),
+            DockEv::Music => {
+                if self.panels.beat_period_ms!=0 {
+                    self.panels.refresh_progress();
+                    self.wake();
+                }
+            }
             DockEv::Settings=>return Some(Act::OpenSettings),
             DockEv::Volume(d) => if !self.hidden && !self.dragging && !self.menu_up {crate::sysctl::wheel_volume(d);},
             DockEv::Down => self.on_down(),
@@ -4344,19 +4875,16 @@ impl Dock {
                         // A periodic refresh may have queued a wake without any pixel change.
                         // UpdateLayeredWindow retains the last frame independently of the DIB.
                         if self.last_paint.elapsed().as_millis() >= 1500 && !self.dragging && self.hovered.is_none() {
-                            self.surface=None;
-                            self.over=None;
-                            self.label=None;
-                            // The compositor retains the final frame. The next change
-                            // rebuilds these intermediates from the unchanged source.
-                            self.wall_strip=None;
-                            self.behind=None;
-                            self.glass_layer=None;
+                            self.release_frame_layers();
                             // Retain only the two small glass patches for control-only frames.
                         }
                         let deep=idle && windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(info.dwTime)>60000;
-                        if idle && !self.awake && self.hovered.is_none() && !self.dragging {
-                            for item in &mut self.items {item.sample=None;}
+                        if idle && !self.awake && !self.dragging {
+                            self.panels.release_resting();
+                            for item in &mut self.items {
+                                if self.hovered.is_none() {item.sample=None;}
+                                else if let Some(cache)=item.sample.as_mut() {cache.translations.clear();}
+                            }
                         }
                         if idle && self.icons.len()>self.items.len() {
                             self.icons.retain(|k,_| self.items.iter().any(|it|&it.key==k));
@@ -4406,16 +4934,13 @@ impl Dock {
                 self.wake();
             }
             DockEv::DropFiles(files, x, y, trash) => self.drop_files(&files, x, y, trash),
-            DockEv::FanPick(v) => {
-                let h = HWND(v as *mut _);
-                if !unsafe { IsWindow(h) }.as_bool() {
-                    return None;
+            DockEv::FanPick(target) => {
+                let h = HWND(target.hwnd as *mut _);
+                if !target.live() { return None; }
+                crate::fan::next_preview();
+                if self.items.iter().any(|it| !it.leaving && it.wins.iter().any(|w| w.hwnd == h && w.pid == target.pid)) {
+                    return select_window(h, target.pid);
                 }
-                // a minimized one comes back out of the icon with the genie; one on screen just comes forward
-                if unsafe { IsIconic(h) }.as_bool() {
-                    return Some(Act::Restore { front: h, minimized: vec![h] });
-                }
-                shell::activate(h);
             }
             DockEv::Edge => {
                 // Reuse a single primary timer. Require Ctrl and a dwell so
@@ -4440,8 +4965,10 @@ impl Dock {
                         _ => self.corner = side.map(|s| (s, Instant::now(), false)),
                     }
                 }
-                if !self.slides_away() || self.hidden { return None; }
-                if (self.hide > 0.0 && self.at_bottom_edge()) || (self.hide < 1.0 && !self.awake) {
+                if self.hidden || self.awake { return None; }
+                // 透明区域收不到鼠标离开消息，预览也由独立线程关闭。仅在状态变化时唤醒。
+                if (self.slides_away() && self.hide > 0.0 && self.at_bottom_edge()) ||
+                    self.pointer_watch.is_some_and(|watch| self.cursor()!=watch.position || previews_open()!=watch.preview_open) {
                     self.wake();
                 }
             }
@@ -4499,7 +5026,7 @@ impl Dock {
                     self.bd_due.0 = true;
                 }
                 // Short bursts for geometry changes only. Video keeps the low steady cap.
-                let fps = if self.bd_due.1 { 60.0 } else { BACKDROP_FPS };
+                let fps = backdrop_fps(self.bd_due.1,crate::frame_pacing::decorations_reduced(),self.cfg.animation_fps);
                 if layout && self.bd_timer {
                     unsafe {let _=KillTimer(self.hwnd,TIMER_BACKDROP);}
                     self.bd_timer=false;
@@ -4509,8 +5036,8 @@ impl Dock {
                     self.backdrop_tick();
                 } else if !self.bd_timer {
                     // until the timer fires, the capture thread posts nothing more (its pending flag stays set)
-                    self.bd_timer = true;
-                    unsafe { SetTimer(self.hwnd, TIMER_BACKDROP, (wait * 1000.0).ceil() as u32, None) };
+                    self.bd_timer = unsafe { SetTimer(self.hwnd, TIMER_BACKDROP, (wait * 1000.0).ceil() as u32, None) != 0 };
+                    if !self.bd_timer { self.backdrop_tick(); }
                 }
             }
             DockEv::BackdropRecheck => {
@@ -4539,7 +5066,14 @@ impl Dock {
                     }
                 }
             }
-            DockEv::Flash(h) => self.wants_attention(HWND(h as *mut _)),
+            DockEv::Flash(h) => self.flash_badge(HWND(h as *mut _)),
+            DockEv::WindowDestroyed(h) => {
+                let mut changed = false;
+                for it in &mut self.items {
+                    changed |= it.prune_flashes(false, Some(HWND(h as *mut _)));
+                }
+                self.badge_changed(changed);
+            }
             // Windows sends a burst while monitors come and go: settle first
             DockEv::DisplayChanged => unsafe {
                 SetTimer(self.hwnd, TIMER_DISPLAY, 400, None);
@@ -4730,6 +5264,108 @@ fn dot_dark_on(px: &[u8], w: i32, h: i32, cx: i32, cy: i32, r: i32, was_dark: bo
 }
 
 #[cfg(test)]
+mod notification_tests {
+    use super::*;
+
+    fn window(h: isize, pid: u32) -> AppWindow {
+        AppWindow {
+            hwnd: HWND(h as _), pid, exe: None, aumid: None, window_aumid: None,
+            profile_directory: None, relaunch: None, title: String::new(),
+        }
+    }
+
+    #[test]
+    fn repeated_flashes_only_set_one_static_dot_and_preserve_launch_motion() {
+        let mut it = Item::new("run:chat".into(), String::new(), None, 1.);
+        it.wins.push(window(1, 10));
+        let source = (it.wins[0].hwnd, 10);
+        let background = [HWND::default(); 2];
+        assert!(it.remember_flash(source, background));
+        for _ in 0..100 {
+            assert!(!it.remember_flash(source, background));
+        }
+        assert_eq!(it.flash_sources.len(), 1);
+        assert!(it.flash_dot());
+        assert_eq!((it.badge, it.bounce_t, it.launching), (0, 0., false));
+        it.badge = 4;
+        assert!(!it.flash_dot());
+        assert!(!it.prune_flashes(true, None));
+        assert_eq!(it.badge, 4);
+        it.badge = 0;
+        assert!(!it.flash_dot());
+        it.launching = true;
+        it.bounce_t = 0.125;
+        assert!(it.remember_flash(source, background));
+        assert_eq!((it.bounce_t, it.launching), (0.125, true));
+    }
+
+    #[test]
+    fn a_hidden_dock_neither_draws_nor_wakes_for_badges() {
+        let mut cfg = Config::default();
+        for auto_hide in [false, true] {
+            for hide_maximized in [false, true] {
+                cfg.auto_hide = auto_hide;
+                cfg.hide_maximized = hide_maximized;
+                assert!(!badges_visible(&cfg, 1.));
+                assert!(badges_visible(&cfg, 0.));
+            }
+        }
+        cfg.dock_hidden = true;
+        assert!(!badges_visible(&cfg, 0.));
+        cfg.dock_hidden = false;
+        cfg.badges = false;
+        assert!(!badges_visible(&cfg, 0.));
+    }
+
+    #[test]
+    fn flash_sources_follow_window_identity_and_clear_on_app_activation() {
+        let mut it = Item::new("pin:chat".into(), String::new(), None, 1.);
+        it.wins = vec![window(1, 10), window(2, 20)];
+        let a = (it.wins[0].hwnd, 10);
+        let b = (it.wins[1].hwnd, 20);
+        let background = [HWND::default(); 2];
+        assert!(!it.remember_flash(a, [HWND::default(), b.0]));
+        assert!(!it.remember_flash((a.0, 42), background));
+        assert!(it.remember_flash(a, background));
+        assert!(!it.remember_flash(b, background));
+        assert!(!it.prune_flashes(false, Some(a.0)));
+        assert!(it.flash_dot());
+        assert!(it.prune_flashes(false, Some(b.0)));
+        assert!(!it.flash_dot());
+        assert!(it.remember_flash(a, background));
+        it.wins[0].pid = 99;
+        assert!(it.prune_flashes(false, None));
+        assert!(it.remember_flash(b, background));
+        assert!(it.prune_flashes(true, None));
+        assert!(!it.flash_dot());
+    }
+
+    #[test]
+    fn notice_icons_use_exact_window_then_app_id_and_avoid_ambiguous_processes() {
+        let app = |h: u32, pid| {
+            let mut it = Item::new(format!("run:{h}"), String::new(), Some(Rc::new(Pixmap::new(h, 1).unwrap())), 1.);
+            it.wins.push(window(h as isize, pid));
+            it
+        };
+        let mut items = [app(1, 10), app(2, 10), app(3, 30)];
+        items[0].aumid = Some("Chat".into());
+        items[1].wins[0].window_aumid = Some("Work".into());
+        items[1].wins[0].aumid = Some("Chat".into());
+        let icon = |window, id| cached_notice_icon(&items, window, id).map(|p| p.width());
+        assert_eq!(icon(Some((2, 10)), "Chat"), Some(2));
+        assert_eq!(icon(Some((2, 99)), ""), None);
+        assert_eq!(icon(None, "CHAT"), Some(1));
+        assert_eq!(icon(None, "work"), Some(2));
+        assert_eq!(icon(Some((9, 10)), "shell.chat"), None);
+        assert_eq!(icon(Some((9, 30)), "shell.chat"), Some(3));
+        assert_eq!(icon(None, "unknown"), None);
+        items[1].icon = None;
+        assert!(cached_notice_icon(&items, Some((2, 10)), "").is_none());
+        assert!(cached_notice_icon(&items, Some((9, 10)), "shell.chat").is_none());
+    }
+}
+
+#[cfg(test)]
 mod glass_key_tests {
     use super::glass_key_px;
 
@@ -4766,7 +5402,35 @@ fn close_request_targets_only_selected_window() {
 
 #[cfg(test)]
 mod ring_tests {
-    use super::{next_in_ring, update_ring};
+    use super::{foreground_selection, next_in_ring, show_all_windows, update_ring, Act, HWND};
+
+    #[test]
+    fn show_all_raises_only_peers_and_preserves_the_visible_front() {
+        let [a, b, c] = [1, 2, 3].map(|n| HWND(n as *mut _));
+        let mut placed = Vec::new();
+        let action = show_all_windows(&[(a, 10), (b, 20), (c, 30)], vec![], |w, front| placed.push((w, front)));
+        assert_eq!(placed, [(c, a), (b, a)]);
+        assert!(matches!(action, Some(Act::Activate { target, pid: 10 }) if target == a));
+        let mixed = show_all_windows(&[(a, 10)], vec![b, c], |_, _| panic!("no visible peers"));
+        assert!(matches!(mixed, Some(Act::Restore { front, minimized }) if front == a && minimized == [b, c]));
+        let hidden = show_all_windows(&[], vec![b, c], |_, _| panic!("no visible peers"));
+        assert!(matches!(hidden, Some(Act::Restore { front, minimized }) if front == b && minimized == [b, c]));
+        assert!(show_all_windows(&[], vec![], |_, _| unreachable!()).is_none());
+    }
+
+    #[test]
+    fn gaining_focus_during_a_press_does_not_minimize_or_cycle_the_target() {
+        let a = HWND(1 as *mut _);
+        let b = HWND(2 as *mut _);
+        let c = HWND(3 as *mut _);
+        let windows = [b, c];
+        let ring = [2, 7, 3];
+        assert_eq!(foreground_selection(a, b, &windows, &ring, true), Some(b));
+        assert_eq!(foreground_selection(a, b, &[b], &ring, false), Some(b));
+        assert_eq!(foreground_selection(b, b, &windows, &ring, true), Some(c));
+        assert_eq!(foreground_selection(b, b, &windows, &ring, false), None);
+        assert_eq!(foreground_selection(b, b, &[b], &ring, true), None);
+    }
 
     #[test]
     fn a_click_steps_through_every_window_and_comes_round() {

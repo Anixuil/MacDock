@@ -51,8 +51,10 @@ fn main_caption(hwnd: HWND) -> bool {
 #[derive(Default, Clone, Copy)]
 pub struct Session {
     pid: u32,
-    main: Option<HWND>,
-    tray: Option<HWND>,
+    // Enumeration may finish on a worker. These are borrowed window IDs,
+    // validated again with their owning process on the UI thread.
+    main: Option<isize>,
+    tray: Option<isize>,
 }
 
 impl Session {
@@ -64,21 +66,25 @@ impl Session {
             self.tray = None;
         } else if tray {
             self.pid = pid;
-            self.tray = Some(hwnd);
+            self.tray = Some(hwnd.0 as isize);
         } else if self.main.is_none() || unsafe { IsWindowVisible(hwnd) }.as_bool() {
             self.pid = pid;
-            self.main = Some(hwnd);
+            self.main = Some(hwnd.0 as isize);
         }
     }
 
     fn owns(&self, h: HWND) -> bool {
-        self.pid != 0 && self.pid != u32::MAX && shell::window_pid(h) == self.pid
+        self.process_id().is_some() && shell::window_pid(h) == self.pid
             && shell::exe_name(self.pid).is_some_and(|name| client(&name))
+    }
+
+    pub(crate) fn process_id(&self) -> Option<u32> {
+        (self.pid != 0 && self.pid != u32::MAX).then_some(self.pid)
     }
 
     /// Return false when the regular notification area panel is needed.
     pub fn restore(&self) -> bool {
-        let main = self.main.filter(|&h| self.owns(h));
+        let main = self.main.map(|h| HWND(h as _)).filter(|&h| self.owns(h));
         if let Some(h) = main {
             if unsafe { IsWindowVisible(h) }.as_bool() {
                 shell::activate(h);
@@ -100,7 +106,7 @@ impl Session {
 
     // Only a current, unambiguous icon registration from the same client may be used.
     pub fn invoke_tray(&self) -> bool {
-        let Some(h) = self.tray else { return false };
+        let Some(h) = self.tray.map(|h| HWND(h as _)) else { return false };
         if !self.owns(h) || !tray_class(&class(h)) { return false; }
         tray::invoke_registered(h, self.pid)
     }
@@ -108,6 +114,18 @@ impl Session {
 
 pub fn find(spec: &str, exe: Option<&str>) -> Option<Session> {
     if !is_client(spec, exe) { return None; }
+    let expected = [exe, Some(spec)].into_iter().flatten()
+        .find(|e| client(e) && std::path::Path::new(e).is_absolute());
+    find_session(expected, None)
+}
+
+/// A flash can identify one account even when other accounts are running.
+/// Never substitute a different process just because it has a visible window.
+pub(crate) fn for_notification(pid: Option<u32>) -> Option<Session> {
+    find_session(None, pid)
+}
+
+fn find_session(expected: Option<&str>, required_pid: Option<u32>) -> Option<Session> {
     unsafe extern "system" fn collect(h: HWND, lp: LPARAM) -> BOOL {
         (*(lp.0 as *mut Vec<HWND>)).push(h);
         true.into()
@@ -116,14 +134,13 @@ pub fn find(spec: &str, exe: Option<&str>) -> Option<Session> {
     unsafe { EnumWindows(Some(collect), LPARAM(&mut handles as *mut _ as isize)).ok()?; }
     let mut shell = shell::Shell::default();
     let mut result = Session::default();
-    let expected = [exe, Some(spec)].into_iter().flatten()
-        .find(|e| client(e) && std::path::Path::new(e).is_absolute());
     for h in handles {
         let cls = class(h);
         let tray = tray_class(&cls);
         let legacy = cls == "WeChatMainWndForPC";
         if !tray && !legacy && !qt_main(&cls) { continue; }
         let pid = shell::window_pid(h);
+        if required_pid.is_some_and(|source| source != pid) { continue; }
         let Some(path) = shell.process_info(pid).0 else { continue };
         if !client(&path) || expected.is_some_and(|s| !s.eq_ignore_ascii_case(&path)) { continue; }
         if !tray {
@@ -163,12 +180,14 @@ mod tests {
         let mut session = Session::default();
         let h = HWND(1usize as _);
         session.record(20, h, true);
-        assert_eq!(session.tray, Some(h));
+        assert_eq!(session.tray, Some(h.0 as isize));
+        assert_eq!(session.process_id(), Some(20));
         assert!(session.main.is_none());
         session.record(20, h, false);
-        assert_eq!(session.main, Some(h));
+        assert_eq!(session.main, Some(h.0 as isize));
         session.record(30, h, true);
         assert!(session.tray.is_none() && session.main.is_none());
+        assert!(session.process_id().is_none());
         assert!(!session.restore());
     }
 }

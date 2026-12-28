@@ -19,14 +19,27 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::genie_gpu::{Gpu, Look};
-use crate::gfx::Surface;
+use crate::gfx::{copy_opaque_bgra, Surface};
 use crate::{push, shell, Ev};
+
+mod live_frame;
+mod reveal;
+mod snapshot_store;
+use reveal::{EarlyRestore, RevealStep};
+use snapshot_store::{forget, queue_write, read_current, snap_dir, WriteJob, WRITES};
+mod side;
+mod transition;
+#[cfg(test)]
+mod isolated_tests;
+#[cfg(test)]
+mod preview_tests;
+use transition::{Entrance, Exit, Landing, Start};
 
 // Rows of the strip mesh. The GPU draws each strip as two affine triangles, so few rows show as kinks in the
 // curved sides and a diagonal shear in the content; 128 keeps both under a pixel and still costs nothing.
 pub(crate) const ROWS: usize = 128;
 const MAX_SNAPS: usize = 12; // windows still on screen
-const MAX_MINIMIZED: usize = 10; // in memory (and SNAP_BYTES_MINIMIZED); older ones are read back from disk
+const MAX_MINIMIZED: usize = 10; // animation frames in memory; files serve only preview cards
 const TIMER_CAPTURE: usize = 1;
 const TIMER_PENDING: usize = 2;
 const TIMER_DISARM: usize = 3;
@@ -39,6 +52,11 @@ const WM_CAPTION_NEAR:u32=WM_APP+9;
 pub(crate) const WM_STAGE_UP:u32=WM_APP+11;
 const WM_CAPTION_READY:u32=WM_APP+10;
 const TIMER_PRIME:usize=5;
+const TIMER_TARGETS: usize = 6;
+const TARGET_REUSE_MS: u32 = 180;
+const RELEASE_AFTER_HANDOFF_MS: u32 = 32;
+// 先回收大缓冲，给下一次静置后的单击留一个仍可用的轻量设备。
+const DEVICE_COOL_MS: u32 = 10_000;
 static CAP_RIGHT:AtomicI32=AtomicI32::new(i32::MIN);
 static CAP_TOP:AtomicI32=AtomicI32::new(0);
 static CAP_DPI:AtomicI32=AtomicI32::new(96);
@@ -387,10 +405,6 @@ pub fn restore_async(front: HWND, minimized: Vec<HWND>) {
 
 /// After a restore: the snapshot stays up until the real window is out of the dock and has had a moment to
 /// paint, then dissolves into it instead of vanishing, which hides whatever changed since the snapshot.
-const RESTORE_WAIT_MAX: f64 = 0.6; // give up waiting for the window after this long
-const RESTORE_PAINT: f64 = 0.05; // frames for the window to paint once it is shown
-const RESTORE_FADE: f64 = 0.12;
-
 // ------------------------------------------------------------------ Windows' own minimize animation
 
 /// Puts Windows' minimize animation back to the user's saved setting (WindowMetrics\MinAnimate).
@@ -507,7 +521,7 @@ fn phases(win: R, icon: R, p: f64, travel: f64) -> (f64, f64) {
     let slide = weight(travel);
     let reach = slide * (1.0 - 2.0 * (gap / travel).clamp(0.0, 1.0)).acos() / std::f64::consts::PI;
     // Let the upper edge start moving while the neck forms, even on maximized windows.
-    let delay = (bend - reach).max(0.0).min(slide * 0.46);
+    let delay = (bend - reach).max(0.0).min(slide * 0.30);
     let t = p.clamp(0.0, 1.0) * (slide + delay);
     (half_cosine(t / (delay + reach).max(0.001)), half_cosine((t - delay) / slide))
 }
@@ -735,10 +749,20 @@ fn bytemuck_u32(b: &[u8]) -> &[u32] {
 // ------------------------------------------------------------------ snapshots
 
 struct Snap {
+    owner: u32,
     cold: bool,
     img: Arc<Pixmap>,
     rect: R, // screen pixels
     at: Instant,
+}
+
+impl Snap {
+    fn matches_standby(&self, image: &std::sync::Weak<Pixmap>, rect: R, pixels: &Pixmap) -> bool {
+        image.as_ptr() == Arc::as_ptr(&self.img)
+            && (self.rect.x, self.rect.y, self.rect.w, self.rect.h) == (rect.x, rect.y, rect.w, rect.h)
+            && self.img.width() == pixels.width() && self.img.height() == pixels.height()
+            && self.img.data() == pixels.data()
+    }
 }
 
 /// Snapshot width limit. The restore ends on the snapshot laid exactly over the real window, so it has to be
@@ -746,14 +770,20 @@ struct Snap {
 /// over (and the other way round as a minimize began). Unscaled is no slower to grab than shrunk (~21 ms for
 /// 1920x1040, HALFTONE scaling costs as much as it saves).
 const SNAP_W: i32 = 2560;
-/// Memory for snapshots of minimized windows (newest first; older ones come back from disk) and for windows
-/// still on screen; the newest of each kind is always kept. About what 14 shrunk snapshots used to take.
+// 在 9 百万像素以内保留前台原始分辨率，防止 3K/4K 画面在交接瞬间先缩小再放大。
+fn foreground_width(r: RECT) -> i32 {
+    let w = r.right.saturating_sub(r.left);
+    let h = r.bottom.saturating_sub(r.top);
+    if w > 0 && h > 0 && i64::from(w) * i64::from(h) <= 9_000_000 { w } else { SNAP_W }
+}
+
+/// Separate budgets for minimized and visible windows. Keep the newest of each kind even on a large display.
 const SNAP_BYTES_MINIMIZED: usize = 56 << 20;
 const SNAP_BYTES_ON_SCREEN: usize = 40 << 20;
 /// Snapshots of windows still on screen other than the newest are halved down to under 2x this width
 /// (2560 -> 1280, 1920 -> 960): a quarter of the memory, so several fit the budget. They are the fallback when
 /// a window can't be read at minimize time (Chrome stops drawing a window that is covered, and PrintWindow
-/// then returns black), which is softer at the very end of a restore but beats no genie at all.
+/// then returns black). A confirmed live window takes over as the restore finishes.
 const OLD_SNAP_W: u32 = 800;
 
 /// Copies a window's pixels straight off the screen (the window in front is what's visible there), shrunk to
@@ -786,17 +816,19 @@ fn screen_frame(r: RECT, max_w: i32, arm: Option<(HWND,HWND)>) -> Option<(Pixmap
         ReleaseDC(HWND::default(),screen);
         copied.ok()?;
         if !flushed.as_bool() { return None; }
-        for px in sf.bytes().chunks_exact_mut(4) { px[3]=255; }
         let mut shown = false;
         if let Some((target,overlay)) = arm {
             if IsIconic(target).as_bool() { return None; }
             if dw==w && w as i64*h as i64 <= 9_000_000 {
+                // 此分支直接提交 DIB，必须在更新分层窗口前填好源图的透明度。
+                for px in sf.bytes().chunks_exact_mut(4) { px[3]=255; }
                 sf.present(overlay,r.left,r.top);
                 let _ = ShowWindow(overlay,SW_SHOWNOACTIVATE);
                 shown = true;
             }
         }
-        Some((Pixmap::from_vec(sf.bytes().to_vec(),size)?,shown))
+        let pixels = if shown { sf.bytes().to_vec() } else { copy_opaque_bgra(sf.bytes()) };
+        Some((Pixmap::from_vec(pixels,size)?,shown))
     }
 }
 
@@ -868,9 +900,39 @@ fn virtual_screen() -> R {
     }
 }
 
-// A screen StretchBlt can keep the virtual desktop mapped for minutes.
-// For periodic reads ask just the foreground window for its pixels. One
-// outstanding print at most, with a timed fallback for stuck or black clients.
+/// 当前应用完全露出时直接读取已经合成的原尺寸画面，避免刚恢复就要求客户端同步重画。
+/// 任何遮挡、前台变化、裁剪或缩放均继续走窗口自己的图像路径。
+fn unobscured(h: HWND, rect: RECT) -> bool {
+    unsafe {
+        if GetForegroundWindow() != h || !visible_content(h) || window_rect(h) != Some(rect) { return false; }
+        let mut above = h;
+        for _ in 0..64 {
+            let Ok(next) = GetWindow(above, GW_HWNDPREV) else { return true };
+            if next.is_invalid() { return true; }
+            if next == above || next == h { return false; }
+            above = next;
+            if !IsWindowVisible(above).as_bool() || IsIconic(above).as_bool() { continue; }
+            let mut other = RECT::default();
+            if GetWindowRect(above, &mut other).is_err() || overlaps_frame(rect, other) { return false; }
+        }
+        false
+    }
+}
+
+fn overlaps_frame(r: RECT, other: RECT) -> bool {
+    r.left < other.right && other.left < r.right && r.top < other.bottom && other.top < r.bottom
+}
+
+#[test]
+fn foreground_read_disallows_partial_occlusion_and_allows_adjacent_windows() {
+    let rect = RECT { left:-500, top:0, right:500, bottom:800 };
+    assert!(overlaps_frame(rect, RECT {left:-501, top:50, right:-499, bottom:51}));
+    assert!(!overlaps_frame(rect, RECT {left:500, top:0, right:700, bottom:800}));
+    assert!(!overlaps_frame(rect, RECT {left:-780, top:-200, right:800, bottom:0}));
+    assert!(overlaps_frame(rect, rect));
+}
+
+// While an overlay is active, read only the target window. Never copy an animated frame back into its cache.
 fn periodic_image(key: isize, rect: RECT, limit: i32, window_only: bool) -> Option<Pixmap> {
     use std::sync::atomic::AtomicBool;
     static PRINTING: AtomicBool = AtomicBool::new(false);
@@ -880,6 +942,11 @@ fn periodic_image(key: isize, rect: RECT, limit: i32, window_only: bool) -> Opti
     }
     let h = hwnd_of(key);
     if unsafe { GetForegroundWindow() } != h { return None; }
+    if !window_only && limit == rect.right - rect.left && unobscured(h, rect) {
+        if let Some(image) = grab(rect, limit) {
+            return unobscured(h, rect).then_some(image);
+        }
+    }
     if !unsafe { IsHungAppWindow(h) }.as_bool()
         && PRINTING.compare_exchange(false,true,Ordering::Acquire,Ordering::Relaxed).is_ok() {
         let permit = Permit;
@@ -892,12 +959,18 @@ fn periodic_image(key: isize, rect: RECT, limit: i32, window_only: bool) -> Opti
             return Some(image);
         }
     }
-    if window_only || unsafe { GetForegroundWindow() } != h || unsafe { IsIconic(h) }.as_bool() { return None; }
-    grab(rect,limit)
+    // Never cache pixels from an occluding window if PrintWindow declined or timed out.
+    if window_only || !unobscured(h, rect) { return None; }
+    let image = grab(rect, limit)?;
+    unobscured(h, rect).then_some(image)
 }
 
 fn print_scaled(h: HWND, r: RECT, limit: i32) -> Option<Pixmap> {
     use windows::Win32::Storage::Xps::{PrintWindow,PRINT_WINDOW_FLAGS};
+    if let Some(width) = r.right.checked_sub(r.left).filter(|&w| w > 0 && w <= limit) {
+        // Full-size captures share the bounded crop used by the restore worker, including 3K/4K clients.
+        return grab_window_bounded(h, r, width, 9_000_000);
+    }
     unsafe {
         let mut outer = RECT::default();
         GetWindowRect(h,&mut outer).ok()?;
@@ -906,26 +979,10 @@ fn print_scaled(h: HWND, r: RECT, limit: i32) -> Option<Pixmap> {
         if x<0 || y<0 || w<=0 || height<=0 || x+w>ow || y+height>oh || ow as i64*oh as i64>4_300_000 {
             return None;
         }
-        let mut src = Surface::new(ow as u32,oh as u32)?;
+        let src = Surface::new(ow as u32,oh as u32)?;
         if !PrintWindow(h,src.dc(),PRINT_WINDOW_FLAGS(2)).as_bool() { return None; }
         let dw = w.min(limit);
         let dh = ((height as f64*dw as f64/w as f64).round() as i32).max(1);
-        if w == dw {
-            // PrintWindow already produced the final resolution. Crop straight
-            // into the owned frame, avoiding a second full-size GDI bitmap.
-            if !GdiFlush().as_bool() { return None; }
-            let mut image = Pixmap::new(dw as u32,dh as u32)?;
-            let mut lit = 0usize;
-            for (to,from) in image.data_mut().chunks_exact_mut(dw as usize*4)
-                .zip(src.bytes().chunks_exact(ow as usize*4).skip(y as usize)) {
-                to.copy_from_slice(&from[x as usize*4..(x+w) as usize*4]);
-                for p in to.chunks_exact_mut(4) {
-                    lit += ((p[0]|p[1]|p[2]) >= 16) as usize;
-                    p[3] = 255;
-                }
-            }
-            return (lit*100 > dw as usize*dh as usize).then_some(image);
-        }
         let mut dst = Surface::new(dw as u32,dh as u32)?;
         SetStretchBltMode(dst.dc(),HALFTONE);
         let _ = SetBrushOrgEx(dst.dc(),0,0,None);
@@ -947,56 +1004,74 @@ fn print_scaled(h: HWND, r: RECT, limit: i32) -> Option<Pixmap> {
 /// this is what lets several windows animate at once. None if it fails, the window is wider than `max_w`, or
 /// it comes back black (some GPU-drawn windows do), so the caller can fall back to the screen.
 fn grab_window(h: HWND, r: RECT, max_w: i32) -> Option<Pixmap> {
+    grab_window_bounded(h, r, max_w, 36_000_000)
+}
+
+/// 在分配图像前复核外框大小，窗口可能在后台任务排队期间换屏或改变尺寸。
+fn grab_window_bounded(h: HWND, r: RECT, max_w: i32, max_outer_pixels: i64) -> Option<Pixmap> {
     unsafe {
         let mut wr = RECT::default();
         GetWindowRect(h, &mut wr).ok()?;
-        let (ww, wh) = (wr.right - wr.left, wr.bottom - wr.top);
-        let (cx, cy, w, hh) = (r.left - wr.left, r.top - wr.top, r.right - r.left, r.bottom - r.top);
-        if ww <= 0 || wh <= 0 || w <= 0 || hh <= 0 || w > max_w || cx < 0 || cy < 0 || cx + w > ww || cy + hh > wh {
+        let (ww, wh) = (wr.right.checked_sub(wr.left)?, wr.bottom.checked_sub(wr.top)?);
+        if ww <= 0 || wh <= 0 || i64::from(ww) * i64::from(wh) > max_outer_pixels {
             return None;
         }
-        let sdc = GetDC(HWND::default());
-        let mdc = CreateCompatibleDC(sdc);
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER { biSize: 40, biWidth: ww, biHeight: -wh, biPlanes: 1, biBitCount: 32, ..Default::default() },
-            ..Default::default()
-        };
-        let mut bits = std::ptr::null_mut();
-        let out = match CreateDIBSection(sdc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
-            Ok(dib) => {
-                let old = SelectObject(mdc, dib);
-                let ok = windows::Win32::Storage::Xps::PrintWindow(h, mdc, windows::Win32::Storage::Xps::PRINT_WINDOW_FLAGS(2)).as_bool();
-                let _ = GdiFlush();
-                SelectObject(mdc, old);
-                let src = std::slice::from_raw_parts(bits as *const u32, (ww * wh) as usize);
-                let mut v: Vec<u8> = Vec::with_capacity((w * hh * 4) as usize);
-                let mut lit = 0u32;
-                for y in 0..hh {
-                    let row = &src[((cy + y) * ww + cx) as usize..((cy + y) * ww + cx + w) as usize];
-                    for &px in row {
-                        if px & 0x00F0_F0F0 != 0 {
-                            lit += 1;
-                        }
-                        v.extend_from_slice(&(px | 0xFF00_0000).to_le_bytes());
-                    }
-                }
-                let _ = DeleteObject(dib);
-                // black (or nearly) means the window did not render into the print: not a usable snapshot
-                if ok && lit as i64 * 100 > (w as i64 * hh as i64) { Pixmap::from_vec(v, IntSize::from_wh(w as u32, hh as u32)?) } else { None }
-            }
-            Err(_) => None,
-        };
-        let _ = DeleteDC(mdc);
-        ReleaseDC(HWND::default(), sdc);
-        out
+        if r.left < wr.left || r.top < wr.top || r.right > wr.right || r.bottom > wr.bottom {
+            return None;
+        }
+        let (cx, cy, w, hh) = (r.left - wr.left, r.top - wr.top, r.right.checked_sub(r.left)?, r.bottom.checked_sub(r.top)?);
+        if w <= 0 || hh <= 0 || w > max_w {
+            return None;
+        }
+        let mut dib = Surface::new(ww as u32, wh as u32)?;
+        use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
+        if !PrintWindow(h, dib.dc(), PRINT_WINDOW_FLAGS(2)).as_bool() || !GdiFlush().as_bool() { return None; }
+        crop_window_pixels(dib.bytes(), ww as usize, (cx as usize, cy as usize), (w as u32, hh as u32))
     }
 }
 
+/// 只保留可见矩形，不读取 DIB 外围未绘制像素。空白帧不能覆盖有效快照。
+fn crop_window_pixels(bytes: &[u8], stride: usize, (x, y): (usize, usize), (w, h): (u32, u32)) -> Option<Pixmap> {
+    if w == 0 || h == 0 || x.checked_add(w as usize)? > stride { return None; }
+    let mut out = Pixmap::new(w, h)?;
+    let mut lit = 0usize;
+    for (row, dst) in out.data_mut().chunks_exact_mut(w as usize * 4).enumerate() {
+        let offset = y.checked_add(row)?.checked_mul(stride)?.checked_add(x)?.checked_mul(4)?;
+        let source = bytes.get(offset..offset.checked_add(dst.len())?)?;
+        for (pixel, from) in dst.chunks_exact_mut(4).zip(source.chunks_exact(4)) {
+            let color = u32::from_le_bytes([from[0], from[1], from[2], 255]);
+            lit += usize::from(color & 0x00f0_f0f0 != 0);
+            pixel.copy_from_slice(&color.to_le_bytes());
+        }
+    }
+    (lit * 100 > w as usize * h as usize).then_some(out)
+}
+
+#[test]
+fn fresh_window_frame_rejects_empty_or_incomplete_pixels_and_crops_borders() {
+    let mut pixels = [0u8; 4 * 4 * 4];
+    assert!(crop_window_pixels(&pixels, 4, (1,1), (2,2)).is_none());
+    pixels[20..24].copy_from_slice(&[45, 70, 150, 0]);
+    let frame = crop_window_pixels(&pixels, 4, (1,1), (2,2)).unwrap();
+    assert_eq!(&frame.data()[..4], &[45,70,150,255]);
+    assert!(frame.data().chunks_exact(4).all(|p| p[3] == 255));
+    assert!(crop_window_pixels(&pixels[..32], 4, (1,1), (2,2)).is_none());
+    assert!(crop_window_pixels(&pixels, 4, (3,1), (2,2)).is_none());
+}
+
+fn saved_picture(h: HWND, max_width: u32) -> Option<Pixmap> {
+    let pid = shell::window_pid(h);
+    if pid == 0 { return None; }
+    read_current(h.0 as isize, |paths| {
+        let path = paths.into_iter().find(|f| f.file_stem().and_then(|s| s.to_str())
+            .and_then(|s| s.split('_').nth(1)).and_then(|s| s.parse::<u32>().ok()) == Some(pid))?;
+        let image = crate::gfx::image_file(&path.to_string_lossy(), max_width)?;
+        (shell::window_pid(h) == pid).then_some(image)
+    })
+}
+
 pub fn overview_picture(h: HWND) -> Option<Pixmap> {
-    let pid=shell::window_pid(h).to_string();
-    let f=snap_files(h.0 as isize).into_iter().find(|f|
-        f.file_stem().is_some_and(|s|s.to_string_lossy().split('_').nth(1)==Some(pid.as_str())))?;
-    crate::gfx::image_file(&f.to_string_lossy(),480)
+    saved_picture(h, 480)
 }
 
 /// A picture of a window for the dock's window fan: from DWM while it is on screen (even covered), else the
@@ -1004,11 +1079,7 @@ pub fn overview_picture(h: HWND) -> Option<Pixmap> {
 /// neither is there.
 pub fn window_picture(h: HWND) -> Option<Pixmap> {
     if unsafe { IsIconic(h) }.as_bool() {
-        let pid = shell::window_pid(h).to_string();
-        let f = snap_files(h.0 as isize).into_iter().find(|f| {
-            f.file_stem().is_some_and(|s| s.to_string_lossy().split('_').nth(1) == Some(pid.as_str()))
-        })?;
-        return crate::gfx::image_file(&f.to_string_lossy(), 4096);
+        return saved_picture(h, 4096);
     }
     if unsafe { IsHungAppWindow(h) }.as_bool() {
         return None; // PrintWindow would wait for it to paint, holding up the whole fan
@@ -1030,7 +1101,7 @@ fn pending_batch_cancels_on_second_click() {
     let (tx,rx)=std::sync::mpsc::channel();
     let h=hwnd_of(42);
     g.group=Some(PendingGroup{front:h,pid:1,windows:vec![(h,1)],icon:R{x:1.,y:1.,w:20.,h:20.},
-        pour:Pour::Down,started:Instant::now(),rx,images:Vec::new()});
+        pour:Pour::Down,requested:Instant::now(),started:Instant::now(),rx,images:Vec::new()});
     assert!(g.busy());
     assert!(g.reverse_click(&[h]));
     assert!(!g.busy());
@@ -1042,6 +1113,8 @@ type GrabResult = (isize, Pixmap, R);
 type GrabReceiver = std::sync::mpsc::Receiver<Option<GrabResult>>;
 struct PendingGroup {
     front: HWND, pid: u32, windows: Vec<(HWND,u32)>, icon: R, pour: Pour,
+    // 前台截图和排队时间计入首帧耗时，后台补图的 24 ms 时限独立计算。
+    requested: Instant,
     started: Instant, rx: GrabReceiver, images: Vec<GrabResult>,
 }
 fn start_grabs(hs: &[isize]) -> GrabReceiver {
@@ -1137,7 +1210,7 @@ fn is_contour(img: &Arc<Pixmap>) -> bool {
     CONTOUR.get().is_some_and(|p| Arc::ptr_eq(p, img))
 }
 
-fn window_contour(h: HWND) -> Option<Snap> {
+fn restore_bounds(h: HWND) -> Option<R> {
     let mut wp = WINDOWPLACEMENT { length: std::mem::size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
     unsafe {
         if !IsWindowVisible(h).as_bool() || GetWindowLongW(h, GWL_EXSTYLE) as u32 & WS_EX_TOOLWINDOW.0 != 0
@@ -1160,6 +1233,11 @@ fn window_contour(h: HWND) -> Option<Snap> {
     let w = (rc.right as f64).min(v.right()) - x;
     let height = (rc.bottom as f64).min(v.bottom()) - y;
     if w < 80. || height < 60. || w*height > 16_000_000. { return None; }
+    Some(R { x, y, w, h: height })
+}
+
+fn window_contour(h: HWND) -> Option<Snap> {
+    let rect = restore_bounds(h)?;
     let img = CONTOUR.get_or_init(|| {
         let mut image = Pixmap::new(192, 128).unwrap();
         for (i, px) in image.data_mut().chunks_exact_mut(4).enumerate() {
@@ -1170,7 +1248,12 @@ fn window_contour(h: HWND) -> Option<Snap> {
         }
         Arc::new(image)
     }).clone();
-    Some(Snap { img, rect:R{x,y,w,h:height}, cold:false, at:Instant::now() })
+    Some(Snap { owner: shell::window_pid(h), img, rect, cold: true, at: Instant::now() })
+}
+
+fn matches_frame(rect: R, bounds: RECT) -> bool {
+    (rect.x as i32, rect.y as i32, rect.w as i32, rect.h as i32)
+        == (bounds.left, bounds.top, bounds.right - bounds.left, bounds.bottom - bounds.top)
 }
 
 fn window_rect(h: HWND) -> Option<RECT> {
@@ -1188,126 +1271,6 @@ fn window_rect(h: HWND) -> Option<RECT> {
     ((r.right - r.left) >= 80 && (r.bottom - r.top) >= 60).then_some(r)
 }
 
-struct WriteJob {
-    key: isize,
-    pid: u32,
-    file: String,
-    img: Arc<Pixmap>,
-}
-
-// One short-lived encoder. A rapid reversal invalidates the write before
-// publication; the window fan can never open a partially encoded PNG.
-#[derive(Default)]
-struct Writes {
-    published:HashMap<isize,std::sync::Weak<Pixmap>>,
-    running: bool,
-    active: Option<isize>,
-    pending: std::collections::VecDeque<WriteJob>,
-}
-
-impl Writes {
-    fn cancel(&mut self, key: isize) {
-        if self.active == Some(key) { self.active = None; }
-        self.pending.retain(|j| j.key != key);
-        self.published.remove(&key);
-    }
-
-    fn durable(&self,key:isize,img:&Arc<Pixmap>)->bool{
-        self.published.get(&key).is_some_and(|p|std::ptr::eq(p.as_ptr(),Arc::as_ptr(img)))
-    }
-    fn enqueue(&mut self, job: WriteJob) {
-        self.cancel(job.key);
-        self.pending.push_back(job);
-        while self.pending.len() > 4 || (self.pending.len() > 1 &&
-            self.pending.iter().map(|j| j.img.data().len()).sum::<usize>() > 24 << 20) {
-            self.pending.pop_front();
-        }
-    }
-}
-
-static WRITES: std::sync::LazyLock<Mutex<Writes>> = std::sync::LazyLock::new(Default::default);
-
-fn queue_write(job: WriteJob) {
-    let Ok(mut q) = WRITES.lock() else { return };
-    q.enqueue(job);
-    if q.running { return; }
-    q.running = true;
-    if std::thread::Builder::new().name("persist".into()).spawn(write_snapshots).is_err() {
-        *q = Writes::default();
-    }
-}
-
-fn write_snapshots() {
-    let dir = snap_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    let tmp = std::path::Path::new(&dir).join("encoding.part");
-    loop {
-        let job = {
-            let Ok(mut q) = WRITES.lock() else { return };
-            let Some(j) = q.pending.pop_front() else { q.running = false; return };
-            q.active = Some(j.key);
-            j
-        };
-        let img = &job.img;
-        let saved = crate::gfx::save_png(&tmp.to_string_lossy(), img.width(), img.height(), img.data());
-        let old = snap_files(job.key);
-        let Ok(mut q) = WRITES.lock() else { return };
-        let valid = q.active.take() == Some(job.key) && shell::window_pid(hwnd_of(job.key)) == job.pid;
-        if saved && valid && std::fs::rename(&tmp, &job.file).is_ok() {
-            q.published.retain(|_,v|v.strong_count()>0);
-            q.published.insert(job.key,Arc::downgrade(img));
-            drop(q);
-            for path in old {
-                if path != std::path::Path::new(&job.file) { let _ = std::fs::remove_file(path); }
-            }
-        } else {
-            drop(q);
-            let _ = std::fs::remove_file(&tmp);
-        }
-    }
-}
-
-#[test]
-fn snapshot_queue_cancels_stale_and_bounds_backlog() {
-    let mut q = Writes { active: Some(1), ..Default::default() };
-    let img = Arc::new(Pixmap::new(1, 1).unwrap());
-    for key in [1, 2, 3, 4, 5, 3] {
-        q.enqueue(WriteJob { key, pid: 1, file: String::new(), img: img.clone() });
-    }
-    assert_eq!(q.active, None);
-    assert_eq!(q.pending.iter().map(|j| j.key).collect::<Vec<_>>(), [2, 4, 5, 3]);
-    q.published.insert(5,Arc::downgrade(&img));
-    assert!(q.durable(5,&img));
-    assert!(!q.durable(5,&Arc::new(img.as_ref().clone())));
-    q.cancel(5);
-    assert!(!q.durable(5,&img));
-    assert_eq!(q.pending.len(), 3);
-}
-
-fn snap_dir() -> String {
-    if cfg!(test) { return format!("{}\\snaps", crate::config::dir()); }
-    format!("{}\\MacDock-Preview-V2\\snaps", std::env::var("LOCALAPPDATA").unwrap_or_default())
-}
-
-fn snap_files(h: isize) -> Vec<std::path::PathBuf> {
-    let prefix = format!("{h}_");
-    std::fs::read_dir(snap_dir())
-        .map(|d| d.flatten().map(|e| e.path()).filter(|p| p.file_name().is_some_and(|n| {
-            let n = n.to_string_lossy();
-            n.starts_with(&prefix) && n.strip_suffix(".png").is_some_and(|stem| {
-                stem.split('_').count() == 6 && stem.split('_').all(|v| v.parse::<i64>().is_ok())
-            })
-        })).collect())
-        .unwrap_or_default()
-}
-
-fn forget(h: isize) {
-    if let Ok(mut q) = WRITES.lock() { q.cancel(h); }
-    for f in snap_files(h) {
-        let _ = std::fs::remove_file(f);
-    }
-}
-
 /// Small diagnostic log of animations that could not play, kept under ~100 KB.
 fn log(s: &str) {
     let path = format!("{}\\genie.log", crate::config::dir());
@@ -1321,12 +1284,54 @@ fn log(s: &str) {
     }
 }
 
+/// 仅开启性能记录时启动。磁盘忙时丢弃样本，避免测量本身阻塞动画线程。
+fn stats_writer() -> Option<&'static std::sync::mpsc::SyncSender<String>> {
+    static WRITER: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<String>>> = std::sync::OnceLock::new();
+    WRITER.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<String>(32);
+        std::thread::Builder::new().name("genie-stats".into()).spawn(move || {
+            for message in rx {
+                log(&message);
+            }
+        }).ok()?;
+        Some(tx)
+    }).as_ref()
+}
+
+fn log_stats(message: String) {
+    if let Some(tx) = stats_writer() {
+        let _ = tx.try_send(message);
+    }
+}
+
+/// 从 Genie 收到请求开始计时，区分动画层显示调用返回、首次位移提交和帧同步返回。
+#[derive(Clone, Copy)]
+struct FirstFrame {
+    source: &'static str,
+    requested: Instant,
+    shown: Instant,
+}
+
+impl FirstFrame {
+    fn report(self, submitted: Instant, synced: Instant) -> String {
+        let elapsed_ms = |at: Instant| at.duration_since(self.requested).as_secs_f64() * 1000.;
+        format!("{} request to animation overlay show return {:.2}ms, first motion submit {:.2}ms, first motion frame sync return {:.2}ms",
+            self.source, elapsed_ms(self.shown), elapsed_ms(submitted), elapsed_ms(synced))
+    }
+}
+
 thread_local! {
     static LOOP: std::cell::Cell<(f64, f64, u32)> = const { std::cell::Cell::new((0.0, 0.0, 0)) };
+    static FIRST_MOTION: std::cell::Cell<Option<(FirstFrame, Instant)>> = const { std::cell::Cell::new(None) };
 }
 
 /// Main loop timings (dock frame ms, DwmFlush ms), summed while an animation runs.
 pub fn loop_times(dock: f64, flush: f64) {
+    if !diagnostics() { return; }
+    // 主循环刚完成 DwmFlush 或失败后的退避等待，不能据此推断显示器已完成扫描。
+    if let Some((first, submitted)) = FIRST_MOTION.take() {
+        log_stats(first.report(submitted, Instant::now()));
+    }
     LOOP.with(|c| {
         let (d, f, n) = c.get();
         c.set((d + dock, f + flush, n + 1));
@@ -1336,11 +1341,6 @@ pub fn loop_times(dock: f64, flush: f64) {
 fn on_battery() -> bool {
     let mut ps = windows::Win32::System::Power::SYSTEM_POWER_STATUS::default();
     unsafe { windows::Win32::System::Power::GetSystemPowerStatus(&mut ps).is_ok() && ps.ACLineStatus == 0 }
-}
-
-fn describe(h: HWND) -> String {
-    let pid = shell::window_pid(h);
-    format!("pid {pid} ({:?})", h.0)
 }
 
 // ------------------------------------------------------------------ the low-level mouse hook
@@ -1491,18 +1491,66 @@ fn create_overlay() -> HWND {
 
 // ------------------------------------------------------------------ the genie
 
+/// 截取系统事件的窗口身份与发生时刻。主循环繁忙时，不能把迟到的事件当作一次新操作。
+#[derive(Clone, Copy)]
+pub struct NativeMinimize {
+    pub hwnd: HWND,
+    pid: u32,
+    requested: Instant,
+}
+
+impl NativeMinimize {
+    pub fn observed(hwnd: HWND, event_time: u32) -> Self {
+        let now = Instant::now();
+        let tick = unsafe { windows::Win32::System::SystemInformation::GetTickCount() };
+        let age = transition::event_age(tick, event_time);
+        Self { hwnd, pid: shell::window_pid(hwnd), requested: now.checked_sub(age).unwrap_or(now) }
+    }
+
+    fn current(self) -> bool {
+        self.pid != 0 && shell::window_pid(self.hwnd) == self.pid
+    }
+}
+
+/// 同一组窗口按原层级从后往前绘制。缺少层序记录时，保留点击所指的窗口在最上方。
+fn sort_restore_targets(order: &mut [HWND], front: HWND, stack: &HashMap<isize, u64>) {
+    order.reverse(); // 缺失层序的成员原是从前往后排列。
+    order.sort_by_key(|h| (stack.get(&(h.0 as isize)).copied().unwrap_or(0), *h == front));
+}
+
+fn same_app_window(target: HWND, foreground: HWND) -> bool {
+    if target == foreground { return true; }
+    if target.is_invalid() || foreground.is_invalid() { return false; }
+    unsafe {
+        let root = GetAncestor(target, GA_ROOTOWNER);
+        !root.is_invalid() && root == GetAncestor(foreground, GA_ROOTOWNER)
+    }
+}
+
+fn visible_content(h: HWND) -> bool {
+    unsafe {
+        if h.is_invalid() || !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() { return false; }
+        let mut cloaked = 0u32;
+        DwmGetWindowAttribute(h, windows::Win32::Graphics::Dwm::DWMWA_CLOAKED,
+            &mut cloaked as *mut _ as *mut _, size_of::<u32>() as u32).is_err() || cloaked == 0
+    }
+}
+
+
 // Reuse the original strip mesh and stacking order. Only the playhead changes direction.
 struct Playhead {
     time: f64,
     last: f64,
     speed: f64,
     frame: f64,
+    // 手动限帧可能主动拉长两次提交的间隔，这部分时间不应被长帧保护吞掉。
+    scheduled: f64,
     backwards: bool,
 }
 
 impl Playhead {
     fn new() -> Self {
-        Self { time: 0.0, last: 0.0, speed: 1.0, frame: 1.0 / 60.0, backwards: false }
+        Self { time: 0.0, last: 0.0, speed: 1.0, frame: 1.0 / 60.0, scheduled: 0., backwards: false }
     }
 
     fn present(&mut self, elapsed: f64, end: f64) -> bool {
@@ -1513,7 +1561,7 @@ impl Playhead {
         if (0.002..=0.035).contains(&interval) && interval <= self.frame * 2.5 {
             self.frame += (interval - self.frame) * 0.18;
         }
-        let cap = (self.frame * 2.5).clamp(0.009, 0.040);
+        let cap = (self.frame * 2.5).clamp(0.009, 0.040).max(self.scheduled * 1.5);
         let arrived = self.advance(observed.min(self.last + cap), end);
         self.last = observed;
         arrived
@@ -1534,6 +1582,8 @@ impl Playhead {
 
 struct Anim {
     head: Playhead,
+    // 按真实窗口所在屏幕调度。动画层在窗口与图标之间移动，不可按动画层位置反复换屏。
+    screen: HMONITOR,
     initial_restore: bool,
     /// the windows animating together, back to front (the last one is the window in front)
     items: Vec<Item>,
@@ -1543,6 +1593,13 @@ struct Anim {
     restore: bool,
     duration: f64, // shared across the batch
     frame: u32,
+    entrance: Entrance,
+    landing: Landing,
+    early: Option<EarlyRestore>,
+    target: HWND,
+    target_pid: u32,
+    previous_front: HWND,
+    owners: Vec<(HWND, u32)>,
     start: Instant,
     /// (first, last) refresh time of the motion on the DWM clock; None falls back to `start`
     vsync: Option<(f64, f64)>,
@@ -1552,9 +1609,44 @@ struct Anim {
     reverse_windows: Vec<(HWND, u32)>,
     done: Then,
     finished: Option<Instant>,
-    /// restore: when the windows were first seen out of the dock
-    shown: Option<Instant>,
     stats: Stats,
+}
+
+impl Anim {
+    fn target_valid(&self) -> bool {
+        self.target.is_invalid() || (self.target_pid != 0 && shell::window_pid(self.target) == self.target_pid)
+    }
+
+    fn includes(&self, h: HWND) -> bool {
+        self.owners.iter().any(|&(member, pid)| member == h && pid != 0 && shell::window_pid(h) == pid)
+    }
+
+    fn restored_early(&self) -> bool {
+        self.early.as_ref().is_some_and(EarlyRestore::active)
+    }
+
+    fn superseded(&self, foreground: HWND) -> bool {
+        self.restore && !foreground.is_invalid() && !self.includes(foreground)
+            && !same_app_window(self.target, foreground)
+            && (self.landing.observed_target() || foreground != self.previous_front)
+    }
+
+    /// 主窗口必须已经让位。后台同组窗口若很慢，去掉它的网格，不能让原窗和缩图重叠。
+    fn sources_hidden(&mut self, now: Instant) -> bool {
+        if !self.entrance.waiting_for_window() { return false; }
+        let hidden = |h: HWND| h.is_invalid() || unsafe { IsIconic(h).as_bool() || !IsWindowVisible(h).as_bool() };
+        if !hidden(self.target) { return false; }
+        if self.items.len() == 1 { return true; }
+        for i in (0..self.items.len() - 1).rev() {
+            let h = hwnd_of(self.items[i].h);
+            if self.includes(h) && hidden(h) { continue; }
+            if self.entrance.window_wait(now) < Duration::from_millis(48) { return false; }
+            self.items.remove(i);
+            self.looks.remove(i);
+        }
+        true
+    }
+
 }
 
 /// One window in an animation: its snapshot, where it sits, and how long after the start it begins to move.
@@ -1571,6 +1663,19 @@ fn group_progress(head:&mut Playhead, elapsed:f64, duration:f64, restore:bool)->
     (arrived,if restore{1.-p}else{p})
 }
 
+/// 交接时先依次投递后方窗口，再只激活一次目标。所有跨进程恢复和层级调整均异步投递。
+fn restore_for_selection(front: HWND, windows: &[HWND]) {
+    for (i, &h) in windows.iter().enumerate().rev() {
+        if h == front || windows[..i].contains(&h) || shell::window_pid(h) == 0 { continue; }
+        shell::restore(h);
+        shell::raise(h);
+    }
+    if !front.is_invalid() && shell::window_pid(front) != 0 {
+        shell::activate(front);
+    }
+}
+
+
 #[test]
 fn group_latency_is_bounded(){
     for hz in [60,120,144,165,240] {
@@ -1586,6 +1691,21 @@ fn group_latency_is_bounded(){
     }
 }
 
+#[test]
+fn capped_motion_keeps_duration_instead_of_treating_planned_gaps_as_stalls() {
+    for fps in [1., 5., 10., 15., 30., 60., 75., 120.] {
+        let mut head = Playhead::new();
+        head.scheduled = 1. / fps;
+        let end = 0.5;
+        for i in 1..=(fps * end).ceil() as usize {
+            let elapsed = (i as f64 / fps).min(end);
+            let (_, progress) = group_progress(&mut head, elapsed, end, false);
+            assert!((progress - elapsed / end).abs() < 1e-6, "{fps} FPS at {elapsed}");
+        }
+        assert!((head.time - end).abs() < 1e-6);
+    }
+}
+
 pub(crate) fn diagnostics()->bool{
     static ENABLED:std::sync::OnceLock<bool>=std::sync::OnceLock::new();
     *ENABLED.get_or_init(||std::env::var_os("MACDOCK_GENIE_STATS").is_some_and(|v|v=="1"))
@@ -1594,12 +1714,14 @@ pub(crate) fn diagnostics()->bool{
 /// Frame timing of one animation, written to genie.log when it ends.
 #[derive(Default)]
 struct Stats {
+    first_frame: Option<FirstFrame>,
     last: Option<Instant>,
     frames: u32,
     gaps:Vec<f64>,
     cpu_ms:f64,
     present_wait:f64,
     upload:f64,
+    motion_uploads: u32,
     gap_sum: f64,
     gap_max: f64,
     raster: f64,
@@ -1612,6 +1734,7 @@ struct WaitingRestore {
     wins: Vec<(HWND,u32)>,
     icon: R,
     pour: Pour,
+    requested: Instant,
 }
 
 impl WaitingRestore {
@@ -1621,10 +1744,9 @@ impl WaitingRestore {
     }
 }
 
-// Store identities only. Native requests have already been handled by Windows,
-// whereas a Dock click must still minimize its foreground window under the overlay.
+// 只排队尚未发出的 Dock 请求。系统已经收起的窗口绝不排队补播。
 struct WaitingMinimize {
-    h: HWND, pid: u32, icon: R, pour: Pour, dock: bool, at: Instant, group:Vec<(HWND,u32)>,
+    h: HWND, pid: u32, icon: R, pour: Pour, at: Instant, group:Vec<(HWND,u32)>,
 }
 
 pub struct Genie {
@@ -1644,6 +1766,8 @@ pub struct Genie {
     pending: Vec<(Instant, isize)>,
     anim: Option<Anim>,
     prime: Option<CaptionFrame>,
+    // 只让当前前台窗口复用已经上传但尚未显示的画面，快捷键最小化时无需临时缩放。
+    standby: Option<(isize, std::sync::Weak<Pixmap>)>,
     armed: Option<(isize, Arc<Pixmap>, R)>,
     disarm_at: Option<Instant>,
     surface: Option<(Surface, R)>, // CPU path: pixels and where they map on screen
@@ -1661,7 +1785,7 @@ pub struct Genie {
     stack: HashMap<isize, u64>,
     stack_seq: u64,
     /// the windows of the last dock minimize, already placed in `stack` (their own minimize events follow)
-    stack_batch: Vec<isize>,
+    stack_batch: Vec<(isize, u32, Instant)>,
 }
 
 impl Genie {
@@ -1670,6 +1794,7 @@ impl Genie {
         OVERLAY.store(hwnd.0 as isize, Ordering::Relaxed);
         Genie {
             minimizes: Default::default(), restores: Default::default(), last_overlay: Instant::now(), heap_cooled: false, heap_pass: None,
+            standby: None,
             group: None, hwnd, snaps: HashMap::new(), capture: None, capture_id:0, capture_pid:0, capture_window_only:false, capture_at:Instant::now(), pending: Vec::new(), anim: None, prime:None, armed: None, disarm_at: None, surface: None,
             gpu: None, gpu_area: None, gpu_tried: false, retry_gpu_at: None, original_min_animate: None, paused: false, stores: 0,
             secs: (0.56, 0.5), stack: HashMap::new(), stack_seq: 0, stack_batch: Vec::new(),
@@ -1677,11 +1802,12 @@ impl Genie {
     }
 
     pub fn start(&mut self) {
+        if diagnostics() { let _ = stats_writer(); }
         // Windows' own minimize animation would fight ours
         self.original_min_animate = Some(read_min_animate().unwrap_or(true));
         set_min_animate(false);
         self.clean_persisted();
-        caption_zone(unsafe {GetForegroundWindow()});
+        self.on_foreground_or_moved(unsafe { GetForegroundWindow() });
         start_mouse_hook();
         unsafe {
             SetTimer(self.hwnd, TIMER_CAPTURE, 6000, None);
@@ -1696,6 +1822,9 @@ impl Genie {
         }
         OVERLAY.store(0,Ordering::Relaxed);
         stop_mouse_hook();
+        // Disabling Genie destroys its cooldown timer while the UI thread lives on.
+        self.gpu = None;
+        crate::gfx::release_idle_device();
         if let Some(on) = self.original_min_animate.take() {
             set_min_animate(on);
         }
@@ -1754,10 +1883,9 @@ impl Genie {
         let Some(r) = window_rect(h) else { return };
         let rect = R { x: r.left as f64, y: r.top as f64, w: (r.right - r.left) as f64, h: (r.bottom - r.top) as f64 };
         if sync {
-            if let Some(img) = grab(r, SNAP_W) {
-                // A quick release may have removed the window during the screen read.
-                // In that case keep the last foreground image instead of the desktop.
-                if !unsafe { IsIconic(h) }.as_bool() || !self.snaps.contains_key(&(h.0 as isize)) {
+            if let Some(img) = grab(r, foreground_width(r)) {
+                // A fast release must never save what was underneath the foreground window.
+                if unsafe { GetForegroundWindow() == h && !IsIconic(h).as_bool() } && window_rect(h) == Some(r) {
                     self.store(h.0 as isize, img, rect);
                 }
             }
@@ -1776,11 +1904,15 @@ impl Genie {
         if std::thread::Builder::new()
             .name("snapshot".into())
             .spawn(move || {
-                // Only the background fallback is bounded by area. Button and Dock
-                // captures still use the full SNAP_W budget.
+                // 只给当前前台保留一张原分辨率画面，其他窗口仍受原后台像素预算限制。
+                let bounds = RECT { left: rr.0, top: rr.1, right: rr.2, bottom: rr.3 };
                 let pixels=(rr.2-rr.0).max(1) as f64*(rr.3-rr.1).max(1) as f64;
-                let limit=((rr.2-rr.0) as f64*(720000./pixels).sqrt()).round() as i32;
-                let img = periodic_image(key, RECT { left: rr.0, top: rr.1, right: rr.2, bottom: rr.3 }, limit.clamp(1,SNAP_W), window_only);
+                let limit = if !window_only && pixels <= 9_000_000. {
+                    foreground_width(bounds)
+                } else {
+                    (((rr.2-rr.0) as f64*(720000./pixels).sqrt()).round() as i32).clamp(1,SNAP_W)
+                };
+                let img = periodic_image(key, bounds, limit, window_only);
                 if let Ok(mut g) = out.lock() {
                     *g = img;
                 }
@@ -1811,13 +1943,6 @@ impl Genie {
         let Some((h, rect, slot)) = self.capture.take() else { return };
         if self.capture_pid == 0 || shell::window_pid(hwnd_of(h)) != self.capture_pid ||
             self.snaps.get(&h).is_some_and(|s|s.at >= self.capture_at) { return; }
-        if self.minimizes.iter().any(|j| !j.dock && j.h == hwnd_of(h) && j.pid == self.capture_pid)
-            && self.capture_at.elapsed() < Duration::from_millis(750) && !self.snaps.contains_key(&h) {
-            if let Some(img) = slot.lock().ok().and_then(|mut g| g.take()) {
-                self.store(h, img, rect);
-            }
-            return;
-        }
         // A newer synchronous capture may already have started a pour.
         // A late background grab must never replace its restore image.
         if (!self.capture_window_only && (self.busy() || self.armed.is_some())) || unsafe { IsIconic(hwnd_of(h)) }.as_bool() || unsafe { GetForegroundWindow() } != hwnd_of(h) {
@@ -1825,7 +1950,25 @@ impl Genie {
         }
         let img = slot.lock().ok().and_then(|mut g| g.take());
         if let Some(img) = img {
+            if !window_rect(hwnd_of(h)).is_some_and(|bounds| matches_frame(rect, bounds)) { return; }
+            let prepare = !self.capture_window_only && self.prime.is_none() && !self.busy()
+                && self.armed.is_none() && !unsafe { IsWindowVisible(self.hwnd).as_bool() }
+                && img.width() == rect.w as u32 && img.height() == rect.h as u32;
+            // A static foreground needs a fresh timestamp, but no second full-size
+            // DIB or layered-window upload when the hidden cover is pixel-identical.
+            let reuse = prepare && self.standby.as_ref().is_some_and(|(owner, image)| {
+                *owner == h && self.snaps.get(&h).is_some_and(|s|
+                    s.owner == self.capture_pid && s.matches_standby(image, rect, &img))
+                    && self.cover_matches_bounds(rect)
+            });
             self.store(h, img, rect);
+            if prepare {
+                if let Some(s) = self.snaps.get(&h) {
+                    if reuse || self.upload_cover(&s.img, rect) {
+                        self.standby = Some((h, Arc::downgrade(&s.img)));
+                    }
+                }
+            }
         }
     }
 
@@ -1833,16 +1976,16 @@ impl Genie {
         if self.paused {
             return;
         }
-        self.snaps.insert(h, Snap { cold:false, img: Arc::new(img), rect, at: Instant::now() });
+        self.snaps.insert(h, Snap { owner: shell::window_pid(hwnd_of(h)), cold:false, img: Arc::new(img), rect, at: Instant::now() });
         self.stack.retain(|&key, _| unsafe { IsWindow(hwnd_of(key)).as_bool() });
         self.stores += 1;
         self.prune();
     }
 
-    /// A minimized window can't be captured again, so its snapshot is the only way to animate it back: keep
-    /// those (the newest in memory, all on disk) and evict only snapshots of windows still on screen.
+    /// Keep recent animation frames in memory. Eviction never forces a disk read on the next click.
     fn prune(&mut self) {
-        let gone: Vec<isize> = self.snaps.keys().copied().filter(|&k| !unsafe { IsWindow(hwnd_of(k)) }.as_bool()).collect();
+        let gone: Vec<isize> = self.snaps.iter().filter_map(|(&key, s)|
+            (s.owner == 0 || shell::window_pid(hwnd_of(key)) != s.owner).then_some(key)).collect();
         for k in gone {
             self.snaps.remove(&k);
             forget(k);
@@ -1878,34 +2021,15 @@ impl Genie {
         }
     }
 
-    // ---------- snapshots on disk, so minimized windows still animate back after a restart (same files as C#)
-
+    // Persisted images are for previews. A restore must not synchronously decode an old PNG.
     fn persist(&self, h: HWND, s: &Snap) {
         if is_contour(&s.img) { return; }
         let pid = shell::window_pid(h);
+        if pid == 0 || s.owner != pid { return; }
         let r = s.rect;
         let hv = h.0 as isize;
         let file = format!("{}\\{hv}_{pid}_{}_{}_{}_{}.png", snap_dir(), r.x as i32, r.y as i32, r.w as i32, r.h as i32);
         queue_write(WriteJob { key: hv, pid, file, img: s.img.clone() });
-    }
-
-    /// Snapshot of a minimized window from disk (the hwnd may have been reused: the pid must still match).
-    fn load_persisted(&self, h: HWND) -> Option<Snap> {
-        let hv = h.0 as isize;
-        for f in snap_files(hv) {
-            let name = f.file_stem()?.to_string_lossy().into_owned();
-            let p: Vec<&str> = name.split('_').collect();
-            if p.len() != 6 {
-                continue;
-            }
-            let n: Vec<f64> = p[2..].iter().filter_map(|s| s.parse().ok()).collect();
-            if n.len() != 4 || p[1].parse::<u32>().ok() != Some(shell::window_pid(h)) {
-                continue;
-            }
-            let img = crate::gfx::image_file(&f.to_string_lossy(), 4096)?;
-            return Some(Snap { cold:false, img: Arc::new(img), rect: R { x: n[0], y: n[1], w: n[2], h: n[3] }, at: Instant::now() });
-        }
-        None
     }
 
     /// On start: delete snapshots of windows that are gone or no longer minimized.
@@ -2014,13 +2138,17 @@ impl Genie {
         if (w, h) == (img.width(), img.height()) {
             sf.pixmap().data_mut().copy_from_slice(img.data());
         } else {
-            sf.pixmap().draw_pixmap(0, 0, img.as_ref(), &tiny_skia::PixmapPaint::default(),
+            let paint = tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..Default::default() };
+            sf.pixmap().draw_pixmap(0, 0, img.as_ref(), &paint,
                 tiny_skia::Transform::from_scale(w as f32 / img.width() as f32, h as f32 / img.height() as f32), None);
         }
-        sf.present(self.hwnd, rect.x as i32, rect.y as i32);
-        let mut actual=RECT::default();
-        unsafe {GetWindowRect(self.hwnd,&mut actual).is_ok() && actual.left==rect.x as i32 &&
-            actual.top==rect.y as i32 && actual.right-actual.left==w as i32 && actual.bottom-actual.top==h as i32}
+        if !sf.try_present_alpha(self.hwnd, rect.x as i32, rect.y as i32, 255) { return false; }
+        self.cover_matches_bounds(rect)
+    }
+
+    fn cover_matches_bounds(&self, rect: R) -> bool {
+        let mut actual = RECT::default();
+        unsafe { GetWindowRect(self.hwnd, &mut actual).is_ok() && matches_frame(rect, actual) }
     }
 
     // Cache monitor/DPI geometry at admission. Every window shares the same progress.
@@ -2032,11 +2160,11 @@ impl Genie {
             let t0=Instant::now();
             let shape=|i:usize|shape_toward(set[i].win.grow(looks[i].margin as f64),icon,p,pour);
             let submitted=if set.len()==1{
-                g.draw_many(&[(img,shape(0).as_slice(),looks[0])],(a.x,a.y),alpha as f32,pour!=Pour::Down)
+                g.draw_many_at(&[(img,shape(0).as_slice(),looks[0])],(a.x,a.y),alpha as f32,pour!=Pour::Down,p as f32)
             }else{
                 let rows:Vec<_>=(0..set.len()).map(shape).collect();
                 let meshes:Vec<_>=rows.iter().enumerate().map(|(i,r)|(&set[i].img,r.as_slice(),looks[i])).collect();
-                g.draw_many(&meshes,(a.x,a.y),alpha as f32,pour!=Pour::Down)
+                g.draw_many_at(&meshes,(a.x,a.y),alpha as f32,pour!=Pour::Down,p as f32)
             };
             match submitted {
                 Ok(()) => return (0.0, t0.elapsed().as_secs_f64() * 1e3),
@@ -2067,47 +2195,14 @@ impl Genie {
         let y1 = ((b - area.y).ceil() as i32 + 1).clamp(0, sf.h as i32);
         let (bw, bh) = ((x1 - x0).max(1), (y1 - y0).max(1));
         let stride = sf.w as usize;
-        let (dw, dh) = (sf.w as isize, sf.h as isize);
+        let size = (sf.w, sf.h);
         let start = (y0 as usize * stride + x0 as usize) * 4;
         let bytes = sf.bytes();
         let t0 = Instant::now();
         if start < bytes.len() && pour == Pour::Down {
             raster(&mut bytes[start..], stride, area.x + x0 as f64, area.y + y0 as f64, bw as usize, bh as usize, &rows, img);
         } else if pour != Pour::Down {
-            let (win_s, icon_s) = shaped_pair(win, icon, pour);
-            let shaped = shape(win_s, icon_s, p);
-            let (mut sl, mut sr) = (f64::MAX, f64::MIN);
-            for &(a, c, _) in &shaped {
-                sl = sl.min(a);
-                sr = sr.max(c);
-            }
-            let (st, sb) = (shaped[0].2.min(shaped[ROWS].2), shaped[0].2.max(shaped[ROWS].2));
-            let sw = ((sr - sl).ceil() as usize).max(1) + 2;
-            let sh = ((sb - st).ceil() as usize).max(1) + 2;
-            let mut tmp = vec![0u8; sw * sh * 4];
-            let (sox, soy) = (sl - 1.0, st - 1.0);
-            raster(&mut tmp, sw, sox, soy, sw, sh, &shaped, img);
-            for py in 0..sh {
-                for px in 0..sw {
-                    let si = (py * sw + px) * 4;
-                    if tmp[si + 3] == 0 {
-                        continue;
-                    }
-                    let (sx, sy) = match pour {
-                        Pour::Left => (-(soy + py as f64), sox + px as f64),
-                        _ => (soy + py as f64, sox + px as f64),
-                    };
-                    let dx = (sx - area.x).floor() as isize;
-                    let dy = (sy - area.y).floor() as isize;
-                    if dx < 0 || dy < 0 || dx >= dw || dy >= dh {
-                        continue;
-                    }
-                    let di = (dy as usize * stride + dx as usize) * 4;
-                    if di + 4 <= bytes.len() {
-                        bytes[di..di + 4].copy_from_slice(&tmp[si..si + 4]);
-                    }
-                }
-            }
+            side::raster(bytes, size, *area, (x0, y0, x1, y1), &rows, img, pour);
         }
         let t1 = Instant::now();
         let a8 = (alpha.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
@@ -2126,17 +2221,37 @@ impl Genie {
                 }
                 a.done = Then::Restore(wins[0], wins);
             }
-            std::mem::replace(&mut a.done, Then::Nothing).run();
+            let done = std::mem::replace(&mut a.done, Then::Nothing);
+            // 不再派发可能在下一次点击之后才回来抢焦点的恢复线程。
+            if let Then::Restore(front, mut members) = done {
+                if a.target_valid() {
+                    members.retain(|&h| a.owners.iter().any(|&(w, pid)| w == h && pid != 0 && shell::window_pid(w) == pid));
+                    if members.contains(&front) { restore_for_selection(front, &members); }
+                }
+            } else {
+                done.run();
+            }
         } else if a.initial_restore {
+            self.reclose_early(a);
             // Restore took these snapshots out of the cache. Return them once, not on every click.
             for it in &a.items {
-                let snap = Snap { cold:false, img: it.img.clone(), rect: it.win, at: Instant::now() };
+                let snap = Snap { owner:shell::window_pid(hwnd_of(it.h)), cold:true, img: it.img.clone(), rect: it.win, at: Instant::now() };
                 self.persist(hwnd_of(it.h), &snap);
                 self.snaps.insert(it.h, snap);
             }
             self.prune();
         }
         a.finished = Some(Instant::now());
+    }
+
+    /// 反向动作使用同一张底图。确认最终意图为收起后只给早已恢复的窗口发送一次最小化。
+    fn reclose_early(&mut self, a: &mut Anim) {
+        if a.restore || !a.target_valid() { return; }
+        let Some(early) = a.early.as_mut().filter(|e| e.active() && !e.reclose) else { return };
+        early.reclose = true;
+        self.stack_batch.retain(|&(k, _, _)| k != a.target.0 as isize);
+        self.stack_batch.push((a.target.0 as isize, a.target_pid, Instant::now()));
+        shell::minimize(a.target);
     }
 
     fn reset_overlay(&mut self) {
@@ -2154,7 +2269,7 @@ impl Genie {
         }
         if let Some(mut a) = self.anim.take() {
             if a.finished.is_none() {
-                std::mem::replace(&mut a.started,Then::Nothing).run();
+                self.commit_minimize(&mut a);
                 self.arrive(&mut a);
             }
         }
@@ -2163,10 +2278,26 @@ impl Genie {
             if let Some(&front) = wins.first() { restore_async(front,wins); }
         }
         self.hide_overlay();
-        unsafe { let _ = KillTimer(self.hwnd,TIMER_COOL); }
+        unsafe {
+            let _ = KillTimer(self.hwnd, TIMER_TARGETS);
+            let _ = KillTimer(self.hwnd, TIMER_COOL);
+        }
         self.gpu = None;
         self.gpu_tried = false;
         crate::gfx::release_idle_device();
+    }
+
+    fn clear_hidden_pixels(&self) {
+        if let Some(mut blank) = Surface::new(1, 1) {
+            blank.bytes().fill(0);
+            blank.present_alpha(self.hwnd, 0, 0, 0);
+        }
+    }
+
+    fn release_standby(&mut self) {
+        if self.standby.take().is_some() && !unsafe { IsWindowVisible(self.hwnd).as_bool() } {
+            self.clear_hidden_pixels();
+        }
     }
 
     fn hide_cover(&self) {
@@ -2175,35 +2306,36 @@ impl Genie {
             let _ = ShowWindow(self.hwnd, SW_HIDE);
             // SW_HIDE retains the layered window's backing bitmap. Replace it
             // only after the compositor has taken over or the gesture ended.
-            if let Some(mut blank) = Surface::new(1,1) {
-                blank.bytes().fill(0);
-                blank.present_alpha(self.hwnd,0,0,0);
-            }
+            self.clear_hidden_pixels();
         }
     }
 
     fn hide_overlay(&mut self) {
+        self.release_standby();
         self.last_overlay = Instant::now();
         self.hide_cover();
         unsafe {
             if let Some(g) = self.gpu.as_mut() {
                 let _ = ShowWindow(g.hwnd, SW_HIDE);
                 g.release_texture();
-                g.release_buffers();
-                SetTimer(self.hwnd,TIMER_COOL,1650,None);
+                // 先完成窗口交接，昂贵的交换链缩容放到下一次空闲定时器中。
+                let delay = if g.needs_background_cleanup() || !g.can_keep_targets() {
+                    RELEASE_AFTER_HANDOFF_MS
+                } else {
+                    TARGET_REUSE_MS
+                };
+                if SetTimer(self.hwnd, TIMER_TARGETS, delay, None) == 0 { g.release_buffers(); }
+                SetTimer(self.hwnd, TIMER_COOL, DEVICE_COOL_MS, None);
             }
         }
-        self.gpu_area = None; // set_area rebuilds the buffers for the next animation
+        self.gpu_area = None; // set_area must reposition even when the dimensions match
         self.surface = None;
     }
 
     // Arm before the expensive grab. Even a release during capture queues cleanup.
     fn clear_prime(&mut self) {
         if self.prime.take().is_some_and(|p|p.staged) && !unsafe{IsWindowVisible(self.hwnd)}.as_bool() {
-            if let Some(mut blank)=Surface::new(1,1) {
-                blank.bytes().fill(0);
-                blank.present_alpha(self.hwnd,0,0,0);
-            }
+            self.clear_hidden_pixels();
         }
         unsafe {let _=KillTimer(self.hwnd,TIMER_PRIME);}
     }
@@ -2235,7 +2367,7 @@ impl Genie {
                 let region=caption_interior(outer,scale,|x,y|minimize_hit(target,x,y));
                 *verified.lock().unwrap()=region;
                 if out.strong_count()==0 || GetForegroundWindow()!=target {return;}
-                let img=grab(r,SNAP_W);
+                let img=grab(r,foreground_width(r));
                 if region.is_none() && GetWindowLongPtrW(target,GWL_STYLE)&WS_MAXIMIZEBOX.0 as isize!=0 {
                     if let Some(area)=img.as_ref().and_then(|im|visual_caption(im,r,scale)) {
                         *verified.lock().unwrap()=Some(area);
@@ -2260,6 +2392,7 @@ impl Genie {
         let slot=p.pixels.clone();
         let Ok(image)=slot.try_lock() else{return};
         let Some(img)=image.as_ref() else{return};
+        self.standby = None;
         let staged=self.upload_cover(img,R{x:r.left as f64,y:r.top as f64,
             w:(r.right-r.left) as f64,h:(r.bottom-r.top) as f64});
         if let Some(p)=&mut self.prime {p.staged=staged;}
@@ -2286,7 +2419,7 @@ impl Genie {
         unsafe {
             let pt = windows::Win32::Foundation::POINT { x, y };
             let h = GetAncestor(WindowFromPoint(pt), GA_ROOT);
-            if h.0.is_null() || shell::window_pid(h) == std::process::id() {
+            if h.0.is_null() || h != GetForegroundWindow() || shell::window_pid(h) == std::process::id() {
                 return;
             }
             let verified=self.prime.as_ref().is_some_and(|p|p.hwnd==h &&
@@ -2299,10 +2432,11 @@ impl Genie {
             ARMED_FOR.store(h.0 as isize, Ordering::Release);
             let key = h.0 as isize;
             if SetTimer(self.hwnd,TIMER_DISARM,450,None) != 0 {
+                self.standby = None;
                 let mut shown = false;
                 if let Some(r) = window_rect(h) {
                     let frame=self.primed_pixels(h,r)
-                        .or_else(||screen_frame(r,SNAP_W,Some((h,self.hwnd))));
+                        .or_else(||screen_frame(r,foreground_width(r),Some((h,self.hwnd))));
                     if let Some((img,visible))=frame {
                         let rect=R{x:r.left as f64,y:r.top as f64,
                             w:(r.right-r.left) as f64,h:(r.bottom-r.top) as f64};
@@ -2311,7 +2445,9 @@ impl Genie {
                     }
                 }
                 if let Some(s) = self.snaps.get(&key) {
-                    if shown || (!is_contour(&s.img) && self.cover(&s.img,s.rect)) {
+                    let recent = s.owner == shell::window_pid(h) && s.at.elapsed() < Duration::from_millis(180)
+                        && window_rect(h).is_some_and(|b| matches_frame(s.rect, b)) && GetForegroundWindow() == h;
+                    if shown || (recent && !is_contour(&s.img) && self.cover(&s.img,s.rect)) {
                         self.armed = Some((key,s.img.clone(),s.rect));
                         self.disarm_at = Some(Instant::now()+Duration::from_millis(450));
                         return;
@@ -2344,9 +2480,7 @@ impl Genie {
             return false;
         }
         if self.anim.as_ref().is_some_and(|a| a.finished.is_some()) {
-            // the last one is only dissolving into its window: cut that short rather than skip this one
-            self.anim = None;
-            self.hide_overlay();
+            self.complete_landing();
         }
         if self.anim.is_some() {
             return false;
@@ -2358,6 +2492,7 @@ impl Genie {
             self.gpu_tried = false;
         }
         let front = items.last().unwrap();
+        self.release_standby();
         let prepared = !restore && n == 1 && self.armed.as_ref().is_some_and(|a| a.0 == front.h && Arc::ptr_eq(&a.1, &front.img));
         if !prepared {
             self.disarm();
@@ -2377,17 +2512,40 @@ impl Genie {
         let area = items.iter().zip(&looks).fold(icon, |a, (it,k)| {
             frame_bounds(a, it.win, k.margin as f64)
         });
-        let setup=Instant::now();
+        let target = hwnd_of(front.h);
+        let target_pid = shell::window_pid(target);
+        let previous_front = unsafe { GetForegroundWindow() };
+        let setup = Instant::now();
+        // 只让几何位置可靠且能被单张底图完整遮住的单窗口提前恢复。
+        let mut early = if restore && n == 1 && !self.paused && !crate::stage::enabled()
+            && crate::flyout::motion() && !crate::desktop_slide::active() && !unsafe { IsHungAppWindow(target).as_bool() }
+            && unsafe { GetWindowLongPtrW(target, GWL_EXSTYLE) } & WS_EX_TOPMOST.0 as isize == 0
+            && matches!(&done, Then::Restore(h, members) if *h == target && members.as_slice() == [target])
+            && (self.gpu.is_some() || !self.gpu_tried) {
+            EarlyRestore::prepare(target, target_pid, previous_front, front.win, f64::from(looks[0].margin))
+        } else { None };
+        let area = early.as_ref().map_or(area, |guard| area.union(&guard.bounds));
         self.ensure_surface(area);
+        if self.gpu.is_none() { early = None; }
         let setup_ms=setup.elapsed().as_secs_f64()*1000.;
         let p0 = if restore { 1.0 } else { 0.0 };
+        let owners = match (&started, &done) {
+            (Then::Minimize(windows), _) | (_, Then::Restore(_, windows)) =>
+                windows.iter().map(|&h| (h, shell::window_pid(h))).collect(),
+            _ => items.iter().map(|it| { let h = hwnd_of(it.h); (h, shell::window_pid(h)) }).collect(),
+        };
         let (raster,submit)=self.draw_set(&items,&looks,p0,icon,1.,pour);
         let upload=self.gpu.as_ref().map_or(0.,|g|g.upload_ms);
-        if diagnostics(){log(&format!("setup {setup_ms:.2}ms first raster {raster:.2} submit {submit:.2}"));}
+        if diagnostics(){log_stats(format!("setup {setup_ms:.2}ms first raster {raster:.2} submit {submit:.2}"));}
         unsafe {
             let _ = ShowWindow(self.overlay(), SW_SHOWNOACTIVATE);
         }
+        let shown_at = Instant::now();
+        let reference = items.last().map_or(icon, |item| item.win);
+        let rect = RECT { left: reference.x as i32, top: reference.y as i32,
+            right: reference.right() as i32, bottom: reference.bottom() as i32 };
         self.anim = Some(Anim {
+            screen: unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) },
             head: Playhead::new(), initial_restore: restore,
             reverse_windows: match &started {
                 Then::Minimize(wins) => wins.iter().copied()
@@ -2395,21 +2553,31 @@ impl Genie {
                     .map(|h| (h, shell::window_pid(h))).collect(),
                 _ => Vec::new(),
             },
-            items, looks, icon, pour, restore, duration: if restore { self.secs.1 } else { self.secs.0 }, frame: if prepared { 1 } else { 0 },
-            start: Instant::now(), vsync: None, started, done, finished: None, shown: None, stats: Stats{upload,..Default::default()},
+            items, looks, icon, pour, restore, duration: if restore { self.secs.1 } else { self.secs.0 }, frame: 0,
+            entrance: Entrance::new(restore, shown_at), landing: Landing::default(), early, target, target_pid, previous_front, owners,
+            start: shown_at, vsync: None, started, done, finished: None, stats: Stats{upload,..Default::default()},
         });
         true
     }
 
-    fn finish_dissolve(&mut self, target: Option<isize>) {
-        let Some(a) = self.anim.take() else { return };
-        // Only the front image is needed for an immediate second click.
-        // Drop the others without resampling a whole group on the frame thread.
-        if let Some(it) = a.items.into_iter().rev().find(|it| target.is_none_or(|k| k == it.h)) {
-            self.snaps.insert(it.h, Snap { cold:false, img: it.img, rect: it.win, at: Instant::now() });
+    fn record_first_show(&mut self, source: &'static str, requested: Instant) {
+        if diagnostics() {
+            if let Some(a) = &mut self.anim {
+                a.stats.first_frame = Some(FirstFrame { source, requested, shown: a.start });
+            }
         }
+    }
+
+    /// 展开结束直接交给真窗。旧纹理和临时取图都不能冒充刚刚采集的新快照。
+    fn complete_landing(&mut self) {
+        let Some(a) = self.anim.take() else { return };
         self.hide_overlay();
-        self.prune();
+        if a.restore && a.target_valid() {
+            let key = a.target.0 as isize;
+            self.pending.retain(|p| p.1 != key);
+            self.pending.push((Instant::now() + Duration::from_millis(240), key));
+            unsafe { SetTimer(self.hwnd, TIMER_PENDING, 120, None); }
+        }
     }
 
     pub fn reverse_click(&mut self, wins: &[HWND]) -> bool {
@@ -2417,7 +2585,7 @@ impl Genie {
             self.group=None;
             return true;
         }
-        if let Some(n) = self.minimizes.iter().position(|j| j.dock && wins.contains(&j.h)) {
+        if let Some(n) = self.minimizes.iter().position(|j| wins.contains(&j.h)) {
             self.minimizes.remove(n);
             return true;
         }
@@ -2427,45 +2595,141 @@ impl Genie {
             return true;
         }
         let Some(a) = self.anim.as_mut() else { return false };
-        if !a.items.iter().any(|it| wins.contains(&hwnd_of(it.h))) { return false; }
+        if !wins.iter().any(|&h| a.includes(h)) { return false; }
         if a.finished.is_some() {
-            // A click during the dissolve belongs to the newly visible window.
-            // Keep its image for the next minimize, even before foreground capture.
+            // Once the target is visible a click belongs to the real window.
             if a.restore {
-                if a.items.iter().any(|it| unsafe { IsIconic(hwnd_of(it.h)) }.as_bool()) {
+                if !a.target.is_invalid() && !visible_content(a.target) {
                     return true;
                 }
-                self.finish_dissolve(None);
+                self.complete_landing();
             }
             return false;
         }
         a.head.backwards = !a.head.backwards;
         a.restore = !a.restore;
-        // The real windows stay minimized until a restore reaches its endpoint.
-        // If a click cancels a minimize before it even starts, leave the real windows alone.
-        if a.frame < 3 && a.restore && matches!(a.started, Then::Minimize(_)) {
+        if a.restore {
+            a.previous_front = unsafe { GetForegroundWindow() };
+            if a.early.as_ref().is_some_and(|early| early.reclose) {
+                // 上一轮已经消费了恢复命令。只有新的展开意图才能再次要求系统还原。
+                a.landing = Landing::default();
+                a.done = Then::Restore(a.target, vec![a.target]);
+            }
+        } else if let Some(early) = &mut a.early {
+            early.cancel_refresh();
+        }
+        // 常规收起尚未发出最小化请求时，取消即可；提前恢复的窗口需等反向运动结束再收起。
+        if !a.entrance.moving() && a.restore && matches!(a.started, Then::Minimize(_)) {
             self.anim = None;
-            self.stack_batch.clear();
             self.hide_overlay();
         }
         true
     }
 
-    fn defer_minimize(&mut self, h: HWND, icon: R, pour: Pour, dock: bool) -> bool {
+    fn defer_minimize(&mut self, h: HWND, icon: R, pour: Pour) -> bool {
         let pid = shell::window_pid(h);
         if pid == 0 || self.paused { return false; }
-        if let Some(j) = self.minimizes.iter_mut().find(|j| j.h == h && j.pid == pid) {
-            j.dock &= dock;
-            return true;
-        }
+        if self.minimizes.iter().any(|j| j.h == h && j.pid == pid) { return true; }
         if self.minimizes.len() >= 4 { return false; }
-        self.minimizes.push_back(WaitingMinimize { h, pid, icon, pour, dock, at: Instant::now(),group:Vec::new() });
+        self.minimizes.push_back(WaitingMinimize { h, pid, icon, pour, at: Instant::now(), group: Vec::new() });
         true
     }
 
-    /// Called once per display frame while busy. Frame 1: our first frame is on screen; frame 3: it has been
-    /// composed, so the real window may now vanish under it and the motion starts.
+    /// 只为实际发出的系统请求登记去重标记，交接前的反向点击不会吞掉下一次操作。
+    fn minimize_tracked(&mut self, windows: &[HWND]) {
+        let now = Instant::now();
+        self.stack_batch.retain(|&(key, _, time)| now.saturating_duration_since(time) < Duration::from_secs(2)
+            && !windows.contains(&hwnd_of(key)));
+        for &h in windows {
+            let pid = shell::window_pid(h);
+            if pid == 0 || unsafe { IsIconic(h).as_bool() } { continue; }
+            self.stack_batch.push((h.0 as isize, pid, now));
+            shell::minimize(h);
+        }
+    }
+
+    fn commit_minimize(&mut self, a: &mut Anim) {
+        if let Then::Minimize(mut windows) = std::mem::replace(&mut a.started, Then::Nothing) {
+            windows.retain(|&h| a.includes(h));
+            self.minimize_tracked(&windows);
+        }
+    }
+
+    /// DwmFlush 返回成功才记为合成时钟，退避等待和消息泵空转均不计数。
+    pub fn after_composition(&mut self, composed: bool) {
+        if !composed { return; }
+        if let Some(a) = &mut self.anim {
+            a.entrance.composed();
+            a.landing.composed();
+            if let Some(early) = &mut a.early { early.composed(); }
+        }
+    }
+
+    /// 用户明确选择了一个已经可见的窗口。先撤旧画面，不执行过期的还原和聚焦动作。
+    pub fn select_visible(&mut self, target: HWND) {
+        self.restores.clear();
+        self.minimizes.clear();
+        self.group = None;
+        self.clear_prime();
+        self.disarm();
+        if let Some(mut a) = self.anim.take() {
+            if !a.restore && !a.includes(target) && a.target_valid() {
+                self.commit_minimize(&mut a);
+                self.reclose_early(&mut a);
+            }
+            self.retire(a);
+        }
+    }
+
+    fn retire(&mut self, a: Anim) {
+        self.hide_overlay();
+        if !a.initial_restore { return; }
+        // 若在展开中途改选其他应用，保留仍处于最小化状态的快照，供下次使用。
+        for it in a.items {
+            let h = hwnd_of(it.h);
+            let pid = shell::window_pid(h);
+            if pid == 0 || !a.owners.contains(&(h, pid)) || !unsafe { IsIconic(h).as_bool() } { continue; }
+            let snap = Snap { owner: pid, cold: true, img: it.img, rect: it.win, at: Instant::now() };
+            self.persist(h, &snap);
+            self.snaps.insert(it.h, snap);
+        }
+        self.prune();
+    }
+
+    pub fn foreground_changed(&mut self, h: HWND) {
+        if h != unsafe { GetForegroundWindow() } { return; }
+        // 窗口已由外部操作还原时，不能继续在它上方播放旧收起动画。
+        let visible = visible_content(h);
+        if visible { self.stack_batch.retain(|&(key, _, _)| key != h.0 as isize); }
+        if self.anim.as_ref().is_some_and(|a| a.superseded(h) ||
+            (!a.restore && !a.restored_early() && a.entrance.moving() && visible && a.includes(h))) {
+            self.restores.clear();
+            if let Some(a) = self.anim.take() { self.retire(a); }
+        }
+    }
+
+    #[cfg(test)]
     pub fn frame(&mut self) {
+        self.advance_frame(None);
+    }
+
+    /// 捕获、交接与超时按系统事件推进。只限制运动中网格的重绘频率。
+    pub fn frame_paced(&mut self, frames: &mut crate::frame_pacing::Frames) {
+        let first_motion = self.anim.as_ref().is_none_or(|a| a.frame == 0);
+        self.advance_frame(Some(frames));
+        if let Some(group) = &self.group {
+            frames.wake_by(group.started + Duration::from_millis(24));
+        }
+        if let Some(a) = &self.anim {
+            // 合成器的确认只用于真实窗口与遮罩交接。纯运动阶段允许不同刷新率独立推进。
+            let revealing = a.early.as_ref().is_some_and(|early| !early.active() || !a.landing.ready_to_reveal());
+            if !a.entrance.moving() || a.finished.is_some() || (first_motion && a.frame == 1) || revealing {
+                frames.require_composition();
+            }
+        }
+    }
+
+    fn advance_frame(&mut self, frames: Option<&mut crate::frame_pacing::Frames>) {
         if let Some(mut group)=self.group.take() {
             loop {
                 match group.rx.try_recv() {
@@ -2492,17 +2756,17 @@ impl Genie {
                     }
                     group.images.retain(|(id,_,r)|window_rect(hwnd_of(*id)).is_some_and(|b|
                         (b.left,b.top,b.right-b.left,b.bottom-b.top)==(r.x as i32,r.y as i32,r.w as i32,r.h as i32)));
-                    self.finish_group(group.front,open,group.icon,group.pour,group.started,group.images);
+                    self.finish_group(group.front,open,group.icon,group.pour,group.requested,group.images);
                 }
             }
         }
         if !self.restores.is_empty() && self.anim.as_ref().is_none_or(|a| !a.restore && a.finished.is_some()) {
             while let Some(job) = self.restores.pop_front() {
-                let (icon,pour) = (job.icon,job.pour);
+                let (icon,pour,requested) = (job.icon,job.pour,job.requested);
                 let wins = job.live();
                 if let Some(&front) = wins.first() {
-                    log("starting queued restore");
-                    self.restore(front,wins,icon,pour);
+                    if diagnostics() { log_stats("starting queued restore".into()); }
+                    self.restore_at(front,wins,icon,pour,requested);
                     break;
                 }
             }
@@ -2512,100 +2776,180 @@ impl Genie {
                 let h = job.h;
                 if shell::window_pid(h) != job.pid { continue; }
                 let iconic = unsafe { IsIconic(h) }.as_bool();
-                if job.dock {
-                    if iconic || unsafe { GetForegroundWindow() } != h { continue; }
-                    let mut wins=vec![h];
-                    for (other,pid) in job.group{
-                        if pid!=0 && shell::window_pid(other)==pid && unsafe{IsWindowVisible(other).as_bool() && !IsIconic(other).as_bool()}{
-                            wins.push(other);
-                        }
-                    }
-                    self.minimize_from_dock(h,wins,job.icon,job.pour);
-                } else {
-                    if !iconic { continue; }
-                    // A 500 ms animation can span more than 850 ms of wall time
-                    // when compositor stalls are clipped by the playhead.
-                    if job.at.elapsed() > Duration::from_secs_f64((self.secs.0.max(self.secs.1) * 4. + 0.5).clamp(2.5, 5.)) {
-                        log("expired stale minimize after prolonged stall");
-                        continue;
-                    }
-                    let key = h.0 as isize;
-                    if !self.snaps.contains_key(&key) && self.capture.as_ref().is_some_and(|c| c.0 == key) {
-                        if let Some((img, rect)) = self.take_ready(key, job.pid) {
-                            self.store(key, img, rect);
-                        } else if job.at.elapsed() < Duration::from_millis(90) {
-                            self.minimizes.push_front(job);
-                            break;
-                        } else {
-                            self.capture = None; // ignore any late completion for this request
-                        }
-                    }
-                    self.on_minimize_start(h, job.icon, job.pour);
+                if iconic || unsafe { GetForegroundWindow() } != h { continue; }
+                let mut wins = vec![h];
+                for (other, pid) in job.group {
+                    if shell::visible_target(other, pid) { wins.push(other); }
                 }
+                self.minimize_from_dock_at(h, wins, job.icon, job.pour, job.at);
                 break;
             }
         }
         let Some(mut a) = self.anim.take() else { return };
-        if let Some(f) = a.finished {
+        if !a.target_valid() {
+            self.retire(a);
+            return;
+        }
+        if let Some(finished) = a.finished {
             if !a.restore {
-                self.hide_overlay(); // already inside the icon
+                if a.restored_early() && visible_content(a.target) && finished.elapsed() < Duration::from_millis(220)
+                    && unsafe { GetForegroundWindow() } == a.target {
+                    self.anim = Some(a);
+                    return;
+                }
+                self.hide_overlay();
                 return;
             }
-            // wait (without blocking) until the window is out of the dock, let it paint, then dissolve
-            if a.shown.is_none() {
-                let out = a.items.iter().all(|it| it.h == 0 || unsafe { !IsIconic(hwnd_of(it.h)).as_bool() });
-                if (out || f.elapsed().as_secs_f64()>RESTORE_WAIT_MAX) && diagnostics(){
-                    log(&format!("restore visible={} after {:.2}ms",out,f.elapsed().as_secs_f64()*1000.));
-                }
-                if out || f.elapsed().as_secs_f64() > RESTORE_WAIT_MAX {
-                    a.shown = Some(Instant::now());
-                }
-            }
-            let fade = a.shown.map_or(-1.0, |s| s.elapsed().as_secs_f64() - RESTORE_PAINT);
-            if fade >= RESTORE_FADE {
-                self.anim = Some(a);
-                self.finish_dissolve(None);
+            let foreground = unsafe { GetForegroundWindow() };
+            if a.superseded(foreground) {
+                self.retire(a);
                 return;
             }
-            if fade > 0.0 {
-                self.draw_set(&a.items,&a.looks,0.,a.icon,1.-smooth(fade/RESTORE_FADE),a.pour);
+            let ready = a.target.is_invalid() || visible_content(a.target);
+            let at_front = a.target.is_invalid() || same_app_window(a.target, foreground);
+            let now = Instant::now();
+            if a.landing.retry_focus(now.saturating_duration_since(finished),
+                !at_front && foreground == a.previous_front, ready) {
+                shell::activate_visible(a.target, a.target_pid);
+            }
+            let was_ready = a.landing.observed_target();
+            let action = a.landing.step(now, finished, at_front, ready);
+            if !was_ready && a.landing.observed_target() && diagnostics() {
+                log_stats(format!("restore target front and visible after {:.2}ms", finished.elapsed().as_secs_f64()*1000.));
+            }
+            match action {
+                Exit::Hold => {}
+                Exit::Finish => {
+                    if ready && at_front {
+                        self.anim = Some(a);
+                        self.complete_landing();
+                    } else {
+                        self.retire(a);
+                    }
+                    return;
+                }
             }
             self.anim = Some(a);
             return;
         }
-        a.frame += 1;
-        if a.frame == 3 {
-            // At least one compositor tick has passed since the GPU frame was shown.
-            if self.gpu.is_some() { self.hide_cover(); }
-            LOOP.with(|c| c.set((0.0, 0.0, 0)));
-            std::mem::replace(&mut a.started, Then::Nothing).run();
-            a.start = Instant::now();
-            a.vsync = next_vblank().map(|(v, _)| (v, v));
+
+        if a.early.is_some() {
+            match self.advance_restore(&mut a) {
+                RevealStep::Wait => { self.anim = Some(a); return; }
+                RevealStep::Retire => {
+                    self.reclose_early(&mut a);
+                    self.retire(a);
+                    return;
+                }
+                RevealStep::Animate | RevealStep::Fallback => {}
+            }
         }
-        let elapsed = match (a.frame >= 3, a.vsync) {
-            (false, _) => 0.0,
-            (true, Some((first, last))) => match next_vblank() {
+        // 冷启动且没有真窗遮挡能力时，不放大一张虚构的占位图再停在屏幕上。
+        if a.restore && a.initial_restore && a.early.is_none() && a.items.len() == 1 && is_contour(&a.items[0].img) {
+            if !a.superseded(unsafe { GetForegroundWindow() }) && a.target_valid() {
+                self.arrive(&mut a);
+            }
+            self.hide_overlay();
+            return;
+        }
+
+
+        if !a.entrance.moving() {
+            let presented = if a.entrance.awaiting_surface() {
+                self.gpu.as_ref().and_then(Gpu::presented)
+            } else { None };
+            let now = Instant::now();
+            let hidden = a.sources_hidden(now);
+            match a.entrance.step(now, presented, hidden) {
+                Start::Submit => {
+                    self.draw_set(&a.items, &a.looks, 0., a.icon, 1., a.pour);
+                    self.anim = Some(a);
+                    return;
+                }
+                Start::Wait => {
+                    self.anim = Some(a);
+                    return;
+                }
+                Start::Handoff => {
+                    if self.gpu.is_some() { self.hide_cover(); }
+                    self.commit_minimize(&mut a);
+                    self.anim = Some(a);
+                    return;
+                }
+                Start::Cancel => {
+                    // 合成器完全无响应时仍执行一次用户请求，随后直接收尾，绝不迟到补播。
+                    self.commit_minimize(&mut a);
+                    self.retire(a);
+                    return;
+                }
+                Start::Move => {}
+            }
+        }
+        let now = Instant::now();
+        if let Some(frames) = frames {
+            let due = frames.due_on(self.overlay(), a.screen);
+            a.head.scheduled = crate::frame_pacing::screen_interval(a.screen).as_secs_f64();
+            let remaining = if a.head.backwards { a.head.time } else { a.duration - a.head.time };
+            let endpoint = a.start + Duration::from_secs_f64(a.head.last + remaining.max(0.));
+            if now < endpoint { frames.wake_by(endpoint); }
+            if a.frame != 0 && !due && now < endpoint {
+                self.anim = Some(a);
+                return;
+            }
+        }
+        if a.frame == 0 {
+            LOOP.with(|c| c.set((0., 0., 0)));
+            a.start = now;
+            a.vsync = if crate::frame_pacing::mixed_rates() { None } else {
+                next_vblank().map(|(v, per)| (v - per, v - per))
+            };
+        }
+        a.frame += 1;
+        let elapsed = match a.vsync {
+            Some((first, last)) => match next_vblank() {
                 Some((v, per)) => {
-                    // never repeat or reverse a refresh step, even if DWM's clock hiccups
-                    let v = if a.frame > 3 && v < last + per * 0.5 { last + per } else { v };
+                    let v = if v < last + per * 0.5 { last + per } else { v };
                     a.vsync = Some((first, v));
                     v - first
                 }
                 None => {
                     a.vsync = None;
-                    a.start.elapsed().as_secs_f64()
+                    a.start = now.checked_sub(Duration::from_secs_f64(a.head.last)).unwrap_or(now);
+                    a.head.last
                 }
             },
-            (true, None) => a.start.elapsed().as_secs_f64(),
+            None => now.saturating_duration_since(a.start).as_secs_f64(),
         };
         let cpu_start=diagnostics().then(Instant::now);
         let (arrived,p)=group_progress(&mut a.head,elapsed,a.duration,a.initial_restore);
-        let (rt,pt)=self.draw_set(&a.items,&a.looks,p,a.icon,1.,a.pour);
-        if a.frame > 3 && diagnostics() {
+        // 只在这一帧提交期间借用新图，保留原始缓存身份，临时像素不会流入持久化路径。
+        let live = a.early.as_ref().and_then(|state| state.updated.as_ref());
+        let original = live.map(|img| std::mem::replace(&mut a.items[0].img, img.clone()));
+        let handoff = arrived && a.restore && a.restored_early() && a.landing.ready_to_reveal()
+            && same_app_window(a.target, unsafe { GetForegroundWindow() }) && visible_content(a.target);
+        let (rt, pt) = if handoff { (0., 0.) } else {
+            self.draw_set(&a.items, &a.looks, p, a.icon, 1., a.pour)
+        };
+        if let Some(original) = original { a.items[0].img = original; }
+        if a.restored_early() && self.gpu.as_ref().is_none_or(|g| !g.has_restore_background()) {
+            self.reclose_early(&mut a);
+            self.retire(a);
+            return;
+        }
+        if a.head.time > 0.0 {
+            if let Some(first) = a.stats.first_frame.take() {
+                FIRST_MOTION.set(Some((first, Instant::now())));
+            }
+        }
+        if diagnostics() {
             let st = &mut a.stats;
             let now = Instant::now();
             st.cpu_ms+=cpu_start.map_or(0.,|t|now.duration_since(t).as_secs_f64()*1000.);
-            if let Some(g)=self.gpu.as_ref(){st.present_wait+=g.present_ms;st.upload+=g.upload_ms;}
+            if let Some(g) = self.gpu.as_ref().filter(|_| !handoff) {
+                st.present_wait += g.present_ms;
+                st.upload += g.upload_ms;
+                st.motion_uploads += g.upload_calls;
+            }
             if let Some(l) = st.last {
                 let g = (now - l).as_secs_f64() * 1e3;
                 if st.gaps.len()<2048 {st.gaps.push(g);}
@@ -2618,17 +2962,26 @@ impl Genie {
             st.present += pt;
         }
         if arrived {
+            // 最后一帧绘制期间用户也可能切走，提交恢复动作前再核对实时前台。
+            if a.superseded(unsafe { GetForegroundWindow() }) || !a.target_valid() {
+                self.restores.clear();
+                self.retire(a);
+                return;
+            }
             self.arrive(&mut a);
             let st = &mut a.stats;
             if st.frames > 0 {
                 st.gaps.sort_unstable_by(f64::total_cmp);
                 let pct=|p:usize|st.gaps[(st.gaps.len()*p).div_ceil(100)-1];
-                let budget=next_vblank().map_or(0.,|(_,p)|p*1000.);
-                log(&format!("p50/p95/p99 {:.2}/{:.2}/{:.2} ms, budget {budget:.2} ms, over {}/{}",pct(50),pct(95),pct(99),st.gaps.iter().filter(|&&v|v>budget).count(),st.gaps.len()));
+                let ms = crate::frame_pacing::longest_planned_gap(a.screen).as_secs_f64() * 1000.;
+                let over = st.gaps.iter().filter(|&&gap| gap > ms + 0.5).count();
+                let budget = format!("longest planned interval {ms:.2} ms, over (+0.5ms) {over}/{}", st.gaps.len());
+                log_stats(format!("p50/p95/p99 {:.2}/{:.2}/{:.2} ms, {budget}",pct(50),pct(95),pct(99)));
                 let n = st.frames as f64;
                 let avg = st.gap_sum / n;
-                log(&format!("frame wall {:.3}ms Present call {:.3}ms upload calls total {:.3}ms",st.cpu_ms/(n+1.),st.present_wait/(n+1.),st.upload));
-                log(&format!(
+                log_stats(format!("frame wall {:.3}ms Present call {:.3}ms upload total {:.3}ms, motion uploads {}",
+                    st.cpu_ms / (n + 1.), st.present_wait / (n + 1.), st.upload, st.motion_uploads));
+                log_stats(format!(
                     "{} {}x {:.0}x{:.0}: {} frames, interval avg {avg:.1} ms max {:.1} ms, raster {:.2} ms, present {:.2} ms, dock {:.2} ms, flush {:.2} ms, on battery {}",
                     if a.restore { "restore" } else { "minimize" }, a.items.len(), a.items.last().map_or(0.0, |i| i.win.w), a.items.last().map_or(0.0, |i| i.win.h), st.frames, st.gap_max,
                     st.raster / (n + 1.0), st.present / (n + 1.0), LOOP.with(|c| { let (d, _, k) = c.get(); d / k.max(1) as f64 }), LOOP.with(|c| { let (_, f, k) = c.get(); f / k.max(1) as f64 }), on_battery()
@@ -2636,106 +2989,159 @@ impl Genie {
             }
         }
         self.anim = Some(a);
+        if handoff { self.complete_landing(); }
     }
 
-    /// A window started minimizing (title bar, keyboard, anything): fly its snapshot into the dock.
-    pub fn on_minimize_start(&mut self, h: HWND, icon: R, pour: Pour) {
-        ARMED_FOR.store(0, Ordering::Relaxed);
+    /// 先抢在可能较慢的 Dock 图标查找之前接管第一帧。已由 Dock 发起的系统回调只能消费一次。
+    pub fn prepare_native(&mut self, request: NativeMinimize) -> bool {
+        let h = request.hwnd;
         let key = h.0 as isize;
-        let in_batch = match self.stack_batch.iter().position(|&k| k == key) {
-            Some(i) => {
-                self.stack_batch.swap_remove(i);
-                true
-            }
-            None => false,
-        };
-        // A failed capture has no Item but still receives MINIMIZESTART.
-        if in_batch && self.anim.as_ref().is_some_and(|a| !a.initial_restore) {return;}
-        if self.anim.as_ref().is_some_and(|a| a.items.iter().any(|it| it.h == key)) {
-            if !self.anim.as_ref().is_some_and(|a| a.restore && a.finished.is_some()) {
-                return; // already flying
-            }
-            self.finish_dissolve(Some(key));
+        if self.paused || !request.current() { return false; }
+        if let Some(i) = self.stack_batch.iter().position(|&(k, pid, at)| {
+            k == key && pid == request.pid && at.elapsed() < Duration::from_secs(2)
+        }) {
+            self.stack_batch.swap_remove(i);
+            return false;
         }
-        if self.anim.as_ref().is_some_and(|a| a.finished.is_none()) {
-            if !self.defer_minimize(h, icon, pour, false) { log("minimize queue unavailable"); }
-            return;
+        if let Some(a) = self.anim.as_mut().filter(|a| a.restored_early() && a.target == h && a.finished.is_none()) {
+            // 展开过程中用户用系统快捷键再次收起。动作由系统发出，不要在终点重复发命令。
+            a.head.backwards = true;
+            a.restore = false;
+            if let Some(early) = &mut a.early { early.reclose = true; early.cancel_refresh(); }
+            return false;
         }
-        if !self.snaps.contains_key(&key) {
-            if let Some((img,rect))=self.take_ready(key,shell::window_pid(h)) {
-                self.store(key,img,rect);
-            }
+        if let Some(a) = &self.anim {
+            if a.includes(h) && !(a.restore && a.finished.is_some()) { return false; }
+            if a.finished.is_none() { return false; }
+            self.complete_landing();
         }
-        if !self.snaps.contains_key(&key) {
-            if self.capture.as_ref().is_some_and(|c| c.0 == key)
-                && self.capture_pid == shell::window_pid(h)
-                && self.defer_minimize(h, icon, pour, false) {
-                return;
-            }
-            if !self.paused {
-                if let Some(s) = window_contour(h) {
-                    log("minimize using window contour");
-                    self.snaps.insert(key,s);
-                    self.prune();
+        ARMED_FOR.store(0, Ordering::Relaxed);
+        let armed = self.armed.as_ref().is_some_and(|(owner, image, _)| *owner == key &&
+            self.snaps.get(&key).is_some_and(|s| s.owner == request.pid && Arc::ptr_eq(&s.img, image)))
+            && unsafe { IsWindowVisible(self.hwnd).as_bool() };
+        if !armed && self.armed.is_some() { self.disarm(); }
+        let iconic = unsafe { IsIconic(h).as_bool() };
+        if !transition::native_can_start(armed, iconic, request.requested.elapsed()) {
+            if diagnostics() { log_stats("native minimize: expired before handoff".into()); }
+            return false;
+        }
+        if armed { return true; }
+
+        if self.snaps.get(&key).is_some_and(|s| s.owner != request.pid || s.cold || is_contour(&s.img)) {
+            self.snaps.remove(&key);
+        }
+        if !iconic && unsafe { GetForegroundWindow() } == h {
+            if let Some(bounds) = window_rect(h) {
+                if let Some((img, shown)) = screen_frame(bounds, foreground_width(bounds), Some((h, self.hwnd))) {
+                    let rect = R { x: bounds.left as f64, y: bounds.top as f64,
+                        w: (bounds.right-bounds.left) as f64, h: (bounds.bottom-bounds.top) as f64 };
+                    self.store(key, img, rect);
+                    if shown {
+                        if let Some(s) = self.snaps.get(&key) {
+                            self.armed = Some((key, s.img.clone(), rect));
+                            return true;
+                        }
+                    }
                 }
             }
         }
-        let Some(s) = self.snaps.get_mut(&key) else {
-            log(&format!("minimize without snapshot: {}", describe(h)));
+        if self.snaps.get(&key).is_none_or(|s| s.at < self.capture_at) {
+            if let Some((image, rect)) = self.take_ready(key, request.pid) {
+                self.store(key, image, rect);
+            }
+        }
+        let Some(s) = self.snaps.get(&key) else { return false };
+        let prepared = self.standby.as_ref().is_some_and(|(owner, image)|
+            *owner == key && image.as_ptr() == Arc::as_ptr(&s.img));
+        // 空闲时后台捕获降至每分钟一次。只有仍与同一预备图完全匹配的窗口可沿用这份画面。
+        let max_age = if prepared { Duration::from_secs(66) } else { Duration::from_secs(8) };
+        if s.at.elapsed() > max_age || (!iconic && !window_rect(h).is_some_and(|rect| matches_frame(s.rect, rect))) {
+            return false;
+        }
+        if !prepared && !self.upload_cover(&s.img, s.rect) { return false; }
+        // 大图上传本身可能跨过一次刷新。真正显示前再确认一次，避免把已消失的画面重新贴回。
+        if !request.current() ||
+            !transition::native_can_start(false, unsafe { IsIconic(h).as_bool() }, request.requested.elapsed()) {
+            self.clear_hidden_pixels();
+            self.standby = None;
+            return false;
+        }
+        self.standby = None;
+        unsafe { let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE); }
+        self.armed = Some((key, s.img.clone(), s.rect));
+        true
+    }
+
+    pub fn begin_native(&mut self, request: NativeMinimize, icon: R, pour: Pour) {
+        let h = request.hwnd;
+        let key = h.0 as isize;
+        if !request.current() || self.armed.as_ref().is_none_or(|a| a.0 != key) {
             self.disarm();
             return;
-        };
+        }
+        let Some(s) = self.snaps.get_mut(&key) else { self.disarm(); return };
         s.at = Instant::now();
         let (img, rect) = (s.img.clone(), s.rect);
-        if !in_batch {
-            self.stack_seq += 1;
-            self.stack.insert(key, self.stack_seq);
-        }
-        if !self.play(key, img, rect, icon, false, Then::Nothing, Then::Nothing, pour) {
+        self.stack_seq += 1;
+        self.stack.insert(key, self.stack_seq);
+        if self.play(key, img, rect, icon, false, Then::Nothing, Then::Nothing, pour) {
+            self.record_first_show("native minimize", request.requested);
+        } else {
             self.disarm();
         }
-        // Snapshot persistence can contend with the encoder. Submit the visual first.
-        if let Some(s)=self.snaps.get(&key) {self.persist(h,s);}
+        if let Some(s) = self.snaps.get(&key) { self.persist(h, s); }
+    }
+
+    #[cfg(test)]
+    fn on_minimize_start(&mut self, h: HWND, icon: R, pour: Pour) {
+        let request = NativeMinimize { hwnd: h, pid: shell::window_pid(h), requested: Instant::now() };
+        if self.prepare_native(request) { self.begin_native(request, icon, pour); }
     }
 
     /// Minimize started by the dock: put the fresh snapshot on screen first, then minimize under it.
     /// Every open window of the app gets its own genie: the front one from the screen, the others (covered,
     /// at least in part) read from DWM with PrintWindow. A window that cannot be read just minimizes.
     pub fn minimize_from_dock(&mut self, h: HWND, wins: Vec<HWND>, icon: R, pour: Pour) {
+        self.minimize_from_dock_at(h, wins, icon, pour, Instant::now());
+    }
+
+    fn minimize_from_dock_at(&mut self, h: HWND, wins: Vec<HWND>, icon: R, pour: Pour, requested: Instant) {
         if self.anim.as_ref().is_some_and(|a| a.finished.is_some()) {
-            self.finish_dissolve(Some(h.0 as isize));
+            self.complete_landing();
         }
-        if self.anim.is_some() && self.defer_minimize(h,icon,pour,true) {
-            if let Some(job)=self.minimizes.iter_mut().find(|j|j.h==h && j.dock){
+        if self.anim.is_some() && self.defer_minimize(h,icon,pour) {
+            if let Some(job)=self.minimizes.iter_mut().find(|j|j.h==h){
                 job.group=wins.iter().copied().filter(|w|*w!=h).map(|w|(w,shell::window_pid(w))).collect();
             }
             return;
         }
         self.group=None;
-        let capture=Instant::now();
         self.capture(h, true);
         let open: Vec<HWND> = wins.iter().copied().filter(|&w| unsafe { IsWindowVisible(w).as_bool() && !IsIconic(w).as_bool() }).collect();
         let others: Vec<isize> = open.iter().filter(|&&w| w != h).map(|w| w.0 as isize).collect();
         if !self.paused {
             let missing:Vec<_>=others.iter().copied().filter(|k|{
-                !self.snaps.get(k).is_some_and(|s|!s.cold && !is_contour(&s.img) && s.at.elapsed()<Duration::from_millis(120)
+                !self.snaps.get(k).is_some_and(|s|s.owner == shell::window_pid(hwnd_of(*k)) && !s.cold && !is_contour(&s.img) && s.at.elapsed()<Duration::from_millis(120)
                     && window_rect(hwnd_of(*k)).is_some_and(|r|(r.left,r.top,r.right-r.left,r.bottom-r.top)==(s.rect.x as i32,s.rect.y as i32,s.rect.w as i32,s.rect.h as i32)))
             }).collect();
             if !missing.is_empty() && open.contains(&h) && unsafe{GetForegroundWindow()}==h {
                 self.group=Some(PendingGroup {
                     front:h,pid:shell::window_pid(h),windows:open.iter().map(|&w|(w,shell::window_pid(w))).collect(),
-                    icon,pour,started:Instant::now(),rx:start_grabs(&missing),images:Vec::new()
+                    icon,pour,requested,started:Instant::now(),rx:start_grabs(&missing),images:Vec::new()
                 });
                 return;
             }
         }
-        self.finish_group(h,open,icon,pour,capture,Vec::new());
+        self.finish_group(h,open,icon,pour,requested,Vec::new());
     }
 
-    fn finish_group(&mut self,h:HWND,open:Vec<HWND>,icon:R,pour:Pour,capture:Instant,images:Vec<GrabResult>){
+    fn finish_group(&mut self,h:HWND,open:Vec<HWND>,icon:R,pour:Pour,requested:Instant,images:Vec<GrabResult>){
         let others=open.iter().filter(|&&w|w!=h).map(|w|w.0 as isize);
         let mut got: HashMap<isize, (Arc<Pixmap>, R)> = images.into_iter().map(|(k,img,r)|(k,(Arc::new(img),r))).collect();
-        if let Some(s) = self.snaps.get(&(h.0 as isize)) {
+        if let Some(s) = self.snaps.get(&(h.0 as isize)).filter(|s| {
+            s.owner == shell::window_pid(h) && !is_contour(&s.img) && s.at.elapsed() < Duration::from_millis(400)
+                && window_rect(h).is_some_and(|rect| matches_frame(s.rect, rect))
+        }) {
             got.insert(h.0 as isize, (s.img.clone(), s.rect));
         }
         // a window DWM could not give back (covered Chrome draws nothing): the snapshot from when it was last
@@ -2744,7 +3150,7 @@ impl Genie {
             if got.contains_key(&k) {
                 continue;
             }
-            let Some(s) = self.snaps.get(&k) else { continue };
+            let Some(s) = self.snaps.get(&k).filter(|s| s.owner == shell::window_pid(hwnd_of(k))) else { continue };
             let same = window_rect(hwnd_of(k)).is_some_and(|r| {
                 (r.left as f64, r.top as f64, (r.right - r.left) as f64, (r.bottom - r.top) as f64) == (s.rect.x, s.rect.y, s.rect.w, s.rect.h)
             });
@@ -2752,7 +3158,7 @@ impl Genie {
                 got.insert(k, (s.img.clone(), s.rect));
             }
         }
-        if diagnostics(){log(&format!("batch capture {:.2}ms",capture.elapsed().as_secs_f64()*1000.));}
+        if diagnostics(){log_stats(format!("minimize request to snapshots ready {:.2}ms",requested.elapsed().as_secs_f64()*1000.));}
         // back to front, the window in front last
         let stacking=front_first(&open);
         let mut order=stacking.clone();
@@ -2763,27 +3169,53 @@ impl Genie {
         for w in order {
             let k = w.0 as isize;
             if let Some((img, rect)) = got.remove(&k) {
-                let snap = Snap { cold:false, img: img.clone(), rect, at: Instant::now() };
+                let snap = Snap { owner: shell::window_pid(w), cold:false, img: img.clone(), rect, at: Instant::now() };
                 self.persist(w, &snap); // the restore reads it back if memory has let it go
                 self.snaps.insert(k, snap);
                 items.push(Item { h: k, img, win: rect });
             }
         }
-        self.stack_batch.clear();
+        // 前台截图不可用时，不把同组后方窗口的画面压到它上面。
+        if items.last().is_none_or(|item| item.h != h.0 as isize) {
+            self.minimize_tracked(&open);
+            return;
+        }
         for w in stacking.into_iter().rev() {
             self.stack_seq += 1;
             self.stack.insert(w.0 as isize, self.stack_seq);
-            self.stack_batch.push(w.0 as isize);
         }
         self.prune();
         if !self.play_set(items, icon, false, Then::Minimize(open.clone()), Then::Nothing, pour) {
-            minimize_all(&open);
-        }else if diagnostics(){log(&format!("minimize admitted to first show {:.2}ms",capture.elapsed().as_secs_f64()*1000.));}
+            self.minimize_tracked(&open);
+        } else {
+            self.record_first_show("dock minimize", requested);
+        }
     }
 
-    /// Plays the window coming out of the dock, then restores it. Restores at once if there is no snapshot.
-    /// Every minimized window of the app comes out with its own genie, the front one last (on top).
+    /// Dock 的明确选择优先于仍在排队的旧应用。保留同一目标在飞行途中的反向操作。
+    pub fn restore_selected(&mut self, front: HWND, minimized: Vec<HWND>, icon: R, pour: Pour) {
+        self.restores.clear();
+        self.minimizes.clear();
+        if self.anim.as_ref().is_some_and(|a| a.restore && !a.includes(front)) {
+            if let Some(old) = self.anim.take() { self.retire(old); }
+        }
+        // “显示全部”可能传入已可见的前台和另外几扇最小化的窗口。
+        // 此时不应拿后方窗口的快照覆盖前台，而应还原其他成员并确保指定前台最后置顶。
+        if !minimized.contains(&front) && visible_content(front) {
+            self.select_visible(front);
+            restore_for_selection(front, &minimized);
+            return;
+        }
+        self.restore(front, minimized, icon, pour);
+    }
+
+    /// A single window may refresh underneath a confirmed GPU cover. Groups restore back-to-front
+    /// at the endpoint so the selected window stays above its peers.
     pub fn restore(&mut self, front: HWND, minimized: Vec<HWND>, icon: R, pour: Pour) {
+        self.restore_at(front, minimized, icon, pour, Instant::now());
+    }
+
+    fn restore_at(&mut self, front: HWND, minimized: Vec<HWND>, icon: R, pour: Pour, requested_at: Instant) {
         self.group=None;
         if let Some(a) = self.anim.as_ref().filter(|a| a.finished.is_none()) {
             let requested = if minimized.is_empty() { std::slice::from_ref(&front) } else { &minimized };
@@ -2796,41 +3228,42 @@ impl Genie {
                 .filter(|h| !self.restores.iter().any(|j| j.wins.iter().any(|entry| entry.0==*h)))
                 .map(|h| (h,shell::window_pid(h))).filter(|v| v.1!=0).collect();
             if !wins.is_empty() {
-                self.restores.push_back(WaitingRestore { wins,icon,pour });
-                log("queued restore behind active animation");
+                self.restores.push_back(WaitingRestore { wins,icon,pour,requested:requested_at });
+                if diagnostics() { log_stats("queued restore behind active animation".into()); }
             }
             return;
         }
         self.minimizes.retain(|j| j.h != front && !minimized.contains(&j.h));
         // back to front as they went into the dock (unknown ones at the back); the front one returns last and
         // gets the focus. restore_all brings them back in this same order, each on top of the one before.
-        let admitted=Instant::now();
         let mut order=Vec::with_capacity(minimized.len());
         for h in minimized {if !order.contains(&h){order.push(h);}}
         if order.is_empty() {
             order.push(front);
         }
-        order.sort_by_key(|w| self.stack.get(&(w.0 as isize)).copied().unwrap_or(0));
+        sort_restore_targets(&mut order, front, &self.stack);
         for w in &order {
             self.stack.remove(&(w.0 as isize));
         }
-        self.stack_batch.clear();
+        self.stack_batch.retain(|&(key, _, _)| !order.contains(&hwnd_of(key)));
         let front = *order.last().unwrap();
         let then = Then::Restore(front, order.iter().rev().copied().collect());
         let mut items = Vec::new();
         for w in order {
             let key = w.0 as isize;
-            let snap = match self.snaps.remove(&key) {
-                Some(s) if is_contour(&s.img) => None,
-                Some(s) if s.cold =>
-                    self.load_persisted(w).or(Some(s)),
-                Some(s) => Some(s),
-                None => self.load_persisted(w),
-            };
+            // 最小化之前排队的抓图不属于这次还原，即使迟到也不能写回。
+            if self.capture.as_ref().is_some_and(|c| c.0 == key) {
+                self.capture = None;
+                self.capture_id = self.capture_id.wrapping_add(1);
+            }
+            self.pending.retain(|(_, pending)| *pending != key);
+            // 内存缩略图只作为起步画面。点击路径不扫描目录、不解码 PNG。
+            let snap = self.snaps.remove(&key)
+                .filter(|s| s.owner == shell::window_pid(w) && !is_contour(&s.img));
             forget(key);
             match snap {
                 Some(s) => items.push(Item { h: key, img: s.img, win: s.rect }),
-                None => log(&format!("restore without snapshot: {}", describe(w))),
+                None => if diagnostics() { log_stats("restore without in-memory frame".into()); },
             }
         }
         if items.is_empty() && !self.paused {
@@ -2838,29 +3271,39 @@ impl Genie {
                 items.push(Item { h:front.0 as isize, img:s.img, win:s.rect });
             }
         }
-        if items.is_empty() {
-            then.run();
+        // 不能只播放同组后方的窗口，最后一帧才突然换成真正的前台窗口。
+        if items.last().is_none_or(|it| it.h != front.0 as isize) {
+            if let Then::Restore(front, windows) = then { restore_for_selection(front, &windows); }
             return;
         }
         if !self.play_set(items, icon, true, Then::Nothing, then.clone(), pour) {
             log("restore could not start after admission");
-            then.run();
-        }else if diagnostics(){log(&format!("restore admitted to first show {:.2}ms",admitted.elapsed().as_secs_f64()*1000.));}
+            if let Then::Restore(front, windows) = then { restore_for_selection(front, &windows); }
+        } else {
+            self.record_first_show("restore", requested_at);
+        }
     }
 
     pub fn on_foreground_or_moved(&mut self, h: HWND) {
         let fg=unsafe{GetForegroundWindow()};
         if self.prime.as_ref().is_some_and(|p|p.hwnd!=fg) {self.clear_prime();}
+        let key = h.0 as isize;
+        if fg == h && visible_content(h) {
+            // 移动、缩放和跨屏后，不再沿用旧位置的备用图。
+            let changed = self.snaps.get(&key).is_some_and(|s|
+                s.owner != shell::window_pid(h) || !window_rect(h).is_some_and(|r| matches_frame(s.rect, r)));
+            if changed {
+                self.snaps.remove(&key);
+                if self.standby.as_ref().is_some_and(|(window, _)| *window == key) { self.release_standby(); }
+            }
+        }
         caption_zone(fg);
         if self.paused || h.0.is_null() || crate::is_desktop(h) { return; }
-        // A restore doesn't move the window. Reuse its existing snapshot until
-        // the regular refresh, but do capture new clients once motion settles.
-        // Explorer may foreground several clients before returning to the
-        // original one. Their existing previews stay valid during this switch.
+        // 等新前台稳定，再准备下一次收起所需的画面。不可将上次展开的旧图当作新内容。
         if crate::desktop_slide::active() && crate::desktop_slide::participant(h) {return;}
         // let the window finish painting after it comes to front or stops moving
         self.pending.retain(|p| p.1 != h.0 as isize);
-        self.pending.push((Instant::now() + Duration::from_millis(100), h.0 as isize));
+        self.pending.push((Instant::now() + Duration::from_millis(180), h.0 as isize));
         unsafe {
             SetTimer(self.hwnd, TIMER_PENDING, 100, None);
         }
@@ -2950,6 +3393,7 @@ impl Genie {
                 }
                 if due.contains(&fg) && !self.paused && (self.busy() || self.armed.is_some() || self.capture.is_some()) {
                     if self.capture.is_none() && (self.anim.is_some() || self.armed.is_some())
+                        && !self.anim.as_ref().is_some_and(|a| a.includes(hwnd_of(fg)))
                         && !self.snaps.contains_key(&fg) {
                         self.capture(hwnd_of(fg), false);
                     }
@@ -2982,8 +3426,22 @@ impl Genie {
                     self.disarm();
                 }
             }
+            GenieEv::Timer(TIMER_TARGETS) => {
+                let Some(g) = self.gpu.as_mut() else {
+                    unsafe { let _ = KillTimer(self.hwnd, TIMER_TARGETS); }
+                    return;
+                };
+                let delay = if g.needs_background_cleanup() || !g.can_keep_targets() {
+                    RELEASE_AFTER_HANDOFF_MS
+                } else {
+                    TARGET_REUSE_MS
+                };
+                if self.last_overlay.elapsed() < Duration::from_millis(u64::from(delay)) { return; }
+                unsafe { let _ = KillTimer(self.hwnd, TIMER_TARGETS); }
+                if self.gpu_area.is_none() { g.release_buffers(); }
+            }
             GenieEv::Timer(TIMER_COOL) => {
-                if self.last_overlay.elapsed() < Duration::from_millis(1600) { return; }
+                if self.last_overlay.elapsed() < Duration::from_millis(u64::from(DEVICE_COOL_MS)) { return; }
                 unsafe { let _ = KillTimer(self.hwnd,TIMER_COOL); }
                 if !self.busy() && self.armed.is_none() && self.gpu.take().is_some() {
                     self.gpu_tried = false;
@@ -3015,6 +3473,66 @@ impl Genie {
 #[cfg(test)]
 mod shape_tests {
     use super::*;
+
+    #[test]
+    fn standby_reuse_requires_identical_pixels_and_bounds() {
+        let rect = R { x: -100., y: 12., w: 4., h: 2. };
+        let img = Arc::new(Pixmap::new(4, 2).unwrap());
+        let standby = Arc::downgrade(&img);
+        let snap = Snap { owner: 42, cold: false, img, rect, at: Instant::now() };
+        let mut pixels = (*snap.img).clone();
+        assert!(snap.matches_standby(&standby, rect, &pixels));
+        assert!(!snap.matches_standby(&std::sync::Weak::new(), rect, &pixels));
+        assert!(!snap.matches_standby(&standby, R { x: -99., ..rect }, &pixels));
+        assert!(!snap.matches_standby(&standby, rect, &Pixmap::new(2, 4).unwrap()));
+        pixels.data_mut()[31] = 255;
+        assert!(!snap.matches_standby(&standby, rect, &pixels));
+    }
+
+    #[test]
+    fn static_handoff_reuses_the_initial_mesh() {
+        let origin = Instant::now();
+        let mut gate = Entrance::new(false, origin);
+        assert_eq!(gate.step(origin, None, false), Start::Submit);
+        for frame in 1..=3 {
+            assert_eq!(gate.step(origin + Duration::from_millis(frame * 8), Some(false), false), Start::Wait);
+        }
+        assert_eq!(gate.step(origin + Duration::from_millis(32), Some(true), false), Start::Handoff);
+        assert_eq!(gate.step(origin + Duration::from_millis(40), Some(true), false), Start::Wait);
+        assert_eq!(gate.step(origin + Duration::from_millis(48), Some(true), true), Start::Move);
+    }
+
+    #[test]
+    fn foreground_snapshots_preserve_laptop_and_4k_detail_with_a_hard_limit() {
+        let bounds = |right, bottom| RECT { left: 0, top: 0, right, bottom };
+        assert_eq!(foreground_width(bounds(3120, 2080)), 3120);
+        assert_eq!(foreground_width(bounds(3840, 2160)), 3840);
+        assert_eq!(foreground_width(bounds(7680, 4320)), SNAP_W);
+    }
+
+    #[test]
+    fn restore_order_prefers_original_front_on_unknown_or_equal_stack() {
+        let (one, two, three) = (hwnd_of(11), hwnd_of(12), hwnd_of(13));
+        let mut order = vec![one, two, three];
+        sort_restore_targets(&mut order, one, &HashMap::new());
+        assert_eq!(order, [three, two, one]);
+        sort_restore_targets(&mut order, one, &HashMap::from([(11, 1), (12, 1), (13, 2)]));
+        assert_eq!(order.last(), Some(&three));
+        sort_restore_targets(&mut order, two, &HashMap::from([(11, 1), (12, 1)]));
+        assert_eq!(order.last(), Some(&two));
+    }
+
+    #[test]
+    fn first_motion_timing_includes_capture_and_flush() {
+        let requested = Instant::now();
+        let after = |ms| requested + Duration::from_millis(ms);
+        let first = FirstFrame { source: "dock minimize", requested, shown: after(35) };
+        let report = first.report(after(60), after(67));
+        assert!(report.contains("animation overlay show return 35.00ms"));
+        assert!(report.contains("first motion submit 60.00ms"));
+        assert!(report.contains("first motion frame sync return 67.00ms"));
+    }
+
     #[test]
     fn tight_overlay_contains_every_mesh_row() {
         let win = R{x:-1820.,y:-34.,w:1442.,h:901.};
@@ -3157,6 +3675,7 @@ mod shape_tests {
             for _ in 0..2 {
                 g.frame();
                 flush();
+                g.after_composition(true);
                 sample();
             }
             assert!(g.gpu.is_none() || !IsWindowVisible(g.hwnd).as_bool());
@@ -3211,6 +3730,7 @@ mod shape_tests {
                 while g.busy() && frames<300 {
                     g.frame();
                     flush();
+                    g.after_composition(true);
                     let now=visible();
                     if frames<3 {assert!(!now,"exposed before motion");}
                     assert!(!revealed || now,"tile flashed on frame {frames}");
@@ -3241,11 +3761,10 @@ mod shape_tests {
             g.store(key,img.clone(),win);
             assert!(g.play(0,Arc::new(img.clone()),win,icon,false,Then::Nothing,Then::Nothing,Pour::Down));
             for _ in 0..100 { g.on_minimize_start(h,icon,Pour::Down); }
-            assert_eq!(g.minimizes.len(),1);
-            g.minimizes.front_mut().unwrap().at -= Duration::from_millis(1250);
+            assert!(g.minimizes.is_empty(), "native events must not replay after a previous animation");
+            let expired = NativeMinimize { hwnd:h, pid:std::process::id(), requested:Instant::now()-Duration::from_millis(1250) };
             g.anim.as_mut().unwrap().finished=Some(Instant::now());
-            g.frame();
-            assert!(g.anim.as_ref().is_some_and(|a| !a.restore && a.items[0].h==key));
+            assert!(!g.prepare_native(expired));
             g.reset_overlay();
             g.snaps.clear();
             let slot = Arc::new(Mutex::new(None));
@@ -3253,15 +3772,15 @@ mod shape_tests {
             g.capture_pid = std::process::id();
             g.capture_at = Instant::now();
             g.on_minimize_start(h,icon,Pour::Down);
-            assert_eq!(g.minimizes.len(),1);
+            assert!(g.minimizes.is_empty());
             *slot.lock().unwrap() = Some(img);
             g.captured(g.capture_id);
             g.frame();
-            assert!(g.anim.as_ref().is_some_and(|a| !a.restore && a.items[0].h==key));
-            assert!(g.defer_minimize(h,icon,Pour::Down,true));
+            assert!(g.minimizes.is_empty(), "a late capture must not replay a full-size window");
+            assert!(g.defer_minimize(h,icon,Pour::Down));
             assert!(g.reverse_click(&[h]) && g.minimizes.is_empty());
             g.reset_overlay();
-            assert!(g.defer_minimize(h,icon,Pour::Down,false));
+            assert!(g.defer_minimize(h,icon,Pour::Down));
             let _ = DestroyWindow(h);
             g.frame();
             assert!(!g.busy());
@@ -3340,7 +3859,7 @@ mod shape_tests {
                             frames[i]+=1;
                         }
                     }
-                    let _=windows::Win32::Graphics::Dwm::DwmFlush();
+                    g.after_composition(windows::Win32::Graphics::Dwm::DwmFlush().is_ok());
                 }
                 println!("round {round} frames {frames:?}, max gaps us {worst:?}, {:?}",start.elapsed());
                 assert!(!g.busy() && frames.iter().all(|n|*n>=4));
@@ -3366,7 +3885,7 @@ mod shape_tests {
             let mut count=0;
             while g.anim.is_some() && t.elapsed()<Duration::from_secs(3){
                 g.frame();count+=1;
-                let _=windows::Win32::Graphics::Dwm::DwmFlush();
+                g.after_composition(windows::Win32::Graphics::Dwm::DwmFlush().is_ok());
             }
             assert!(g.anim.is_none());
             println!("n={n} frames={count} elapsed={:?} gpu={}",t.elapsed(),g.gpu.is_some());
@@ -3533,6 +4052,49 @@ mod shape_tests {
 #[cfg(test)]
 mod bench {
     use super::*;
+
+    fn two_pass_snapshot(dib: &mut [u8]) -> Vec<u8> {
+        for pixel in dib.chunks_exact_mut(4) { pixel[3] = 255; }
+        dib.to_vec()
+    }
+
+    #[test]
+    fn opaque_snapshot_preserves_bgra_and_source() {
+        for count in [1, 3, 7, 64, 1921] {
+            let bytes: Vec<_> = (0..count * 4 + 1).map(|i| (i * 37) as u8).collect();
+            let mut reference = bytes[1..].to_vec();
+            let original = reference.clone();
+            assert_eq!(copy_opaque_bgra(&bytes[1..]), two_pass_snapshot(&mut reference));
+            assert_eq!(&bytes[1..], original);
+        }
+    }
+
+    #[test]
+    #[ignore = "offline synthetic BGRA copy comparison for optimized builds"]
+    fn compare_opaque_snapshot_copy() {
+        use std::hint::black_box;
+        for (width, height) in [(1920, 1080), (2560, 1707)] {
+            let mut dib = vec![0u8; width * height * 4];
+            let mut times = [Vec::new(), Vec::new()];
+            // 两种顺序交替，预热后各取 20 次。计时内含目标分配，不含模拟 GDI 写入。
+            for round in 0usize..22 {
+                for pass in [round % 2, 1 - round % 2] {
+                    dib.fill(round as u8);
+                    let src = black_box(dib.as_mut_slice());
+                    let start = Instant::now();
+                    let copy = if pass == 0 { two_pass_snapshot(src) } else { copy_opaque_bgra(src) };
+                    black_box(&copy);
+                    let elapsed = start.elapsed().as_secs_f64() * 1000.;
+                    assert_eq!(&copy[copy.len() - 4..], &[round as u8, round as u8, round as u8, 255]);
+                    if round >= 2 { times[pass].push(elapsed); }
+                }
+            }
+            for (name, mut samples) in ["two-pass", "one-pass"].into_iter().zip(times) {
+                samples.sort_unstable_by(f64::total_cmp);
+                println!("{width}x{height} {name} p50 {:.3} ms p95 {:.3} ms", samples[9], samples[18]);
+            }
+        }
+    }
 
     /// cargo test --release genie_bench -- --ignored --nocapture
     #[test]

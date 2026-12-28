@@ -6,7 +6,7 @@
 //! Its own thread and window (layered, topmost, never activates), like the switcher: taking the pictures
 //! (PrintWindow, ~15-25 ms a window) and drawing the cards stay off the dock's frame loop.
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
@@ -25,8 +25,8 @@ use crate::gfx::{self, Font, Surface};
 pub struct Request {
     /// the dock item it is for
     pub key: String,
-    /// (hwnd, title), front first
-    pub wins: Vec<(isize, String)>,
+    /// Window identity at the time the Dock requested the preview, front first.
+    pub wins: Vec<(Target, String)>,
     pub icon: Option<Pixmap>,
     /// the icon on screen, px
     pub anchor: RECT,
@@ -40,7 +40,50 @@ pub struct Request {
     pub side: i8,
 }
 
-/// Posted to the dock when a card is clicked; wparam is the window.
+// The fan and the thumbnail picker share one active preview across all Docks.
+// The Dock can start another request while a previous worker is still painting.
+static PREVIEW: AtomicU32 = AtomicU32::new(0);
+
+pub fn next_preview() -> u32 {
+    PREVIEW.fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Target {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub preview: u32,
+}
+
+impl Target {
+    pub fn current(self) -> bool {
+        self.preview == PREVIEW.load(Ordering::Relaxed)
+    }
+
+    pub fn live(self) -> bool {
+        self.current() && crate::shell::dock_target(HWND(self.hwnd as *mut _), self.pid)
+    }
+
+    // The x64 message carries the original PID and preview number without
+    // pointers into a preview thread's card list, which may already be gone.
+    fn tag(self) -> LPARAM {
+        LPARAM(((u64::from(self.preview) << 32) | u64::from(self.pid)) as isize)
+    }
+
+    pub fn from_message(w: WPARAM, l: LPARAM) -> Self {
+        Self { hwnd: w.0 as isize, pid: l.0 as u32, preview: (l.0 as u64 >> 32) as u32 }
+    }
+
+    pub fn post(self, dock: isize) {
+        if self.live() {
+            unsafe {
+                let _ = PostMessageW(HWND(dock as *mut _), WM_FAN_PICK, WPARAM(self.hwnd as usize), self.tag());
+            }
+        }
+    }
+}
+
+/// Posted to the dock when a card is clicked.
 pub const WM_FAN_PICK: u32 = WM_APP + 40;
 const WM_FAN_SHOW: u32 = WM_APP + 1;
 const WM_FAN_HIDE: u32 = WM_APP + 2;
@@ -100,8 +143,7 @@ pub fn open_for(key: &str) -> bool {
 }
 
 struct Card {
-    hwnd: isize,
-    pid: u32,
+    target: Target,
     img: Pixmap,
     shadow: Option<(Pixmap, f32, f32)>,
     angle: f32, // at rest, degrees
@@ -131,6 +173,7 @@ struct Fan {
     closing: bool,
     motion: bool,
     hovered: Option<usize>,
+    pressed: Option<Target>,
     top: Option<usize>, // drawn last: the hovered card, or the one settling back
     off_since: Option<Instant>,
     last: Instant,
@@ -197,7 +240,7 @@ fn corners(p: &Pose, w: f32, h: f32) -> [Point; 4] {
 }
 
 /// What each card of a fan was made from, to fan.log (kept short): class, pid, rect, minimized, picture.
-fn log_cards(wins: &[(isize, String)], pics: &[Option<Pixmap>]) {
+fn log_cards(wins: &[(Target, String)], pics: &[Option<Pixmap>]) {
     use std::io::Write;
     let path = format!("{}\\fan.log", crate::config::dir());
     if std::fs::metadata(&path).is_ok_and(|m| m.len() > 256 * 1024) {
@@ -205,8 +248,9 @@ fn log_cards(wins: &[(isize, String)], pics: &[Option<Pixmap>]) {
     }
     let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) else { return };
     let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    for ((h, title), pic) in wins.iter().zip(pics) {
-        let hw = HWND(*h as *mut _);
+    for ((target, title), pic) in wins.iter().zip(pics) {
+        let h = target.hwnd;
+        let hw = HWND(h as *mut _);
         let mut cls = [0u16; 128];
         let (mut pid, mut r) = (0u32, RECT::default());
         let (n, iconic, visible) = unsafe {
@@ -387,6 +431,7 @@ impl Fan {
     }
 
     fn start(&mut self, r: Request) {
+        self.pressed = None;
         let s = r.scale.max(0.5);
         self.s = s;
         self.motion = r.motion;
@@ -394,16 +439,18 @@ impl Fan {
         self.side = r.side;
         self.anchor = r.anchor;
         // back window on the left, the front one on the right and on top
-        let wins: Vec<(isize, String)> = r.wins.into_iter().take(MAX_CARDS).rev().collect();
+        let mut wins: Vec<_> = r.wins.into_iter().filter(|(target, _)| target.live()).take(MAX_CARDS).collect();
+        wins.reverse();
         let pics: Vec<Option<Pixmap>> = std::thread::scope(|sc| {
-            let jobs: Vec<_> = wins.iter().map(|(h, _)| {
-                let h = *h;
+            let jobs: Vec<_> = wins.iter().map(|(target, _)| {
+                let target = *target;
                 sc.spawn(move || {
+                    if !target.live() { return None; }
                     // a minimized window's picture is a PNG decoded with WIC: COM on this thread, not borrowed
                     // from whichever other thread happens to have it
                     use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
                     let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-                    let pic = crate::genie::window_picture(HWND(h as *mut _));
+                    let pic = crate::genie::window_picture(HWND(target.hwnd as *mut _));
                     if com {
                         unsafe { CoUninitialize() };
                     }
@@ -412,15 +459,20 @@ impl Fan {
             }).collect();
             jobs.into_iter().map(|j| j.join().ok().flatten()).collect()
         });
+        if wins.first().is_none_or(|(target, _)| !target.current()) {
+            self.finish();
+            return;
+        }
         log_cards(&wins, &pics);
         let ang = angles(wins.len());
-        self.cards = wins.iter().zip(pics).zip(ang).filter_map(|(((h, title), pic), angle)| {
+        self.cards = wins.iter().zip(pics).zip(ang).filter_map(|(((target, title), pic), angle)| {
+            if !target.live() { return None; }
             let img = make_card(pic, r.icon.as_ref(), title, s)?;
             let (w, hh) = (img.width() as f32, img.height() as f32);
             let shadow = gfx::rrect_shadow(0.0, 6.0 * s, w, hh, CORNER * s, 16.0 * s, (0, 0, 0, 0x80));
-            Some(Card { hwnd: *h, pid: crate::shell::window_pid(HWND(*h as *mut _)), img, shadow, angle, lift: 0.0 })
+            Some(Card { target: *target, img, shadow, angle, lift: 0.0 })
         }).collect();
-        if self.cards.is_empty() {
+        if self.cards.first().is_none_or(|card| !card.target.current()) {
             self.finish();
             return;
         }
@@ -491,10 +543,12 @@ impl Fan {
     }
 
     fn close(&mut self) {
-        if self.cards.is_empty() {
+        self.pressed = None;
+        if self.cards.first().is_none_or(|card| !card.target.current()) {
             self.finish();
             return;
         }
+        if !self.closing { self.last = Instant::now(); }
         self.closing = true;
         self.hovered = None;
         if !self.motion {
@@ -536,23 +590,34 @@ impl Fan {
         self.card_at(x - self.pos.0 as f32, y - self.pos.1 as f32, 18.0 * s).is_some()
     }
 
-    fn tick(&mut self) {
+    fn endpoint(&self) -> Option<Instant> {
+        crate::frame_pacing::preview_end(self.last, self.open, self.closing, OPEN_SECS, 0.6)
+    }
+
+    fn animating(&self) -> bool {
+        self.open < 1. || self.closing || self.cards.iter().enumerate().any(|(i, card)| {
+            card.lift != if self.hovered == Some(i) { 1. } else { 0. }
+        })
+    }
+
+    fn tick(&mut self, due: bool) {
         if self.cards.is_empty() {
             return;
         }
         let now = Instant::now();
-        let dt = now.duration_since(self.last).as_secs_f32().min(0.05);
-        self.last = now;
+        let ending = self.endpoint().is_some_and(|end| now >= end);
+        let dt = now.duration_since(self.last).as_secs_f32();
+        if due || ending { self.last = now; }
         let mut moving = false;
-        if self.closing {
-            self.open = (self.open - dt / (OPEN_SECS * 0.6)).max(0.0);
+        if self.closing && (due || ending) {
+            self.open = if ending { 0. } else { (self.open - dt / (OPEN_SECS * 0.6)).max(0.0) };
             if self.open <= 0.0 {
                 self.finish();
                 return;
             }
             moving = true;
-        } else if self.open < 1.0 {
-            self.open = (self.open + dt / OPEN_SECS).min(1.0);
+        } else if self.open < 1.0 && (due || ending) {
+            self.open = if ending { 1. } else { (self.open + dt / OPEN_SECS).min(1.0) };
             moving = true;
         }
         let mut p = POINT::default();
@@ -566,6 +631,7 @@ impl Fan {
                 self.close();
             }
         }
+        if self.cards.is_empty() || (!due && !ending) { return; }
         let hov = if self.closing || self.open < 0.7 { None } else { self.hover_at((p.x - self.pos.0) as f32, (p.y - self.pos.1) as f32) };
         if hov != self.hovered {
             self.hovered = hov;
@@ -619,18 +685,11 @@ impl Fan {
         }
     }
 
-    fn click(&mut self, x: f32, y: f32) {
-        if self.closing || self.cards.is_empty() {
-            return;
-        }
+    fn target_at(&self, x: f32, y: f32) -> Option<Target> {
+        if self.closing || self.cards.is_empty() { return None; }
         // the lifted card is the one the user is looking at; else whatever is drawn under the pointer
-        if let Some(i) = self.hovered.or_else(|| self.card_at(x, y, 0.0)) {
-            let h = self.cards[i].hwnd;
-            unsafe {
-                let _ = PostMessageW(HWND(self.dock as *mut _), WM_FAN_PICK, WPARAM(h as usize), LPARAM(0));
-            }
-            self.close();
-        }
+        let i = self.hovered.or_else(|| self.card_at(x, y, 0.0))?;
+        Some(self.cards.get(i)?.target)
     }
 }
 
@@ -654,7 +713,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                 if f.closing || f.open < 0.9 { return None; }
                 let i=f.card_at(x,y,0.)?;
                 let card=&f.cards[i];
-                Some((HWND(card.hwnd as *mut _),card.pid))
+                card.target.live().then_some((HWND(card.target.hwnd as *mut _),card.target.pid))
             }).flatten();
             if let Some((win,pid)) = target {
                 if pid==0 || crate::shell::window_pid(win)!=pid { return LRESULT(0); }
@@ -671,9 +730,18 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             return LRESULT(0);
         }
-        WM_LBUTTONUP => {
+        WM_LBUTTONDOWN | WM_LBUTTONUP => {
             let (x, y) = ((lp.0 & 0xFFFF) as i16 as f32, ((lp.0 >> 16) & 0xFFFF) as i16 as f32);
-            with(|f| f.click(x, y));
+            with(|f| {
+                let target = f.target_at(x, y);
+                if msg == WM_LBUTTONDOWN {
+                    f.pressed = target;
+                } else if let Some(pick) = f.pressed.take().filter(|&pick| Some(pick) == target) {
+                    // Clear topmost cards before handing the chosen window to the Dock.
+                    f.finish();
+                    pick.post(f.dock);
+                }
+            });
             return LRESULT(0);
         }
         _ => {}
@@ -702,15 +770,17 @@ pub fn start() {
         STATE.with(|st| {
             *st.borrow_mut() = Some(Fan {
                 hwnd, cards: Vec::new(), s: 1.0, pos: (0, 0), size: (1, 1), pivot: (0.0, 0.0), anchor: RECT::default(), low: 0.0,
-                open: 0.0, closing: false, motion: true, hovered: None, top: None, off_since: None, last: Instant::now(), dock: 0, side: 0,
+                open: 0.0, closing: false, motion: true, hovered: None, pressed: None, top: None, off_since: None, last: Instant::now(), dock: 0, side: 0,
                 surface: None, drawn: false,
             })
         });
         HWND_FAN.store(hwnd.0 as isize, Ordering::Relaxed);
         let open = || with(|f| !f.cards.is_empty()).unwrap_or(false);
+        let mut clock = crate::frame_pacing::Pacer::default();
         let mut msg = MSG::default();
         loop {
             if !open() {
+                clock.reset();
                 // closed: sleep until asked to show
                 if !GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
                     return;
@@ -726,17 +796,12 @@ pub fn start() {
                 DispatchMessageW(&msg);
             }
             if open() {
-                // One step per screen refresh, in step with it: the 15 ms timer this replaces runs at 64 Hz, so on
-                // a 60 Hz screen a few steps a second never showed (judder) and at 144 Hz it ran at under half.
-                // at most every 10 ms: every refresh at 60 Hz, every other one at 144-165 Hz
-                let t = Instant::now();
-                if with(|f| t.duration_since(f.last).as_millis() >= 10).unwrap_or(false) {
-                    with(|f| f.tick());
-                }
-                let _ = windows::Win32::Graphics::Dwm::DwmFlush();
-                // no compositor wait (screen off, remote session): don't spin
-                if let Some(rest) = std::time::Duration::from_millis(4).checked_sub(t.elapsed()) {
-                    std::thread::sleep(rest);
+                let due = clock.timer_due(hwnd, Instant::now());
+                if let Some((moving, end)) = with(|fan| {
+                    fan.tick(due);
+                    (fan.animating(), fan.endpoint())
+                }).filter(|_| open()) {
+                    crate::frame_pacing::preview_wait(&clock, moving, end);
                 }
             }
         }
@@ -746,6 +811,25 @@ pub fn start() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_pick_round_trips_window_owner_and_request() {
+        let original = Target { hwnd: 0x1234567, pid: 0x8000_0042, preview: 0x8000_0003 };
+        let picked = Target::from_message(WPARAM(original.hwnd as usize), original.tag());
+        assert_eq!(picked, original);
+        assert_ne!(picked, Target { pid: 3, ..original });
+        assert_ne!(picked, Target { preview: 5, ..original });
+    }
+
+    #[test]
+    fn replacing_a_preview_invalidates_a_queued_pick_of_the_same_window() {
+        let old = Target { hwnd: 10, pid: 20, preview: next_preview() };
+        assert!(old.current());
+        let picked = Target::from_message(WPARAM(old.hwnd as usize), old.tag());
+        let new = Target { preview: next_preview(), ..old };
+        assert!(!picked.current());
+        assert!(new.current());
+    }
 
     #[test]
     fn angles_are_centred_and_capped() {
@@ -782,12 +866,12 @@ mod tests {
             let img = make_card(Some(pic), None, &format!("Window {} — some long title to cut short here", i + 1), s).unwrap();
             let (w, h) = (img.width() as f32, img.height() as f32);
             let shadow = gfx::rrect_shadow(0.0, 6.0 * s, w, h, CORNER * s, 16.0 * s, (0, 0, 0, 0x80));
-            Card { hwnd: 0, pid: 0, img, shadow, angle, lift: if i == 2 { 1.0 } else { 0.0 } }
+            Card { target: Target::default(), img, shadow, angle, lift: if i == 2 { 1.0 } else { 0.0 } }
         }).collect();
         let mut f = Fan {
             hwnd: HWND::default(), cards, s, pos: (0, 0), size: (1, 1), pivot: (0.0, 0.0),
             anchor: RECT { left: 1200, top: 1840, right: 1290, bottom: 1930 }, low: 0.0, open: 1.0, closing: false, motion: true,
-            hovered: Some(2), top: Some(2), off_since: None, last: Instant::now(), dock: 0, side: 0, surface: None, drawn: false,
+            hovered: Some(2), pressed: None, top: Some(2), off_since: None, last: Instant::now(), dock: 0, side: 0, surface: None, drawn: false,
         };
         f.layout(RECT { left: 0, top: 0, right: 2560, bottom: 2000 });
         f.open = 1.0;
@@ -808,12 +892,12 @@ mod tests {
         let s = 1.0;
         let cards: Vec<Card> = angles(2).into_iter().map(|angle| {
             let img = Pixmap::new(232, 150).unwrap();
-            Card { hwnd: 0, pid: 0, img, shadow: None, angle, lift: 0.0 }
+            Card { target: Target::default(), img, shadow: None, angle, lift: 0.0 }
         }).collect();
         let mut f = Fan {
             hwnd: HWND::default(), cards, s, pos: (0, 0), size: (1, 1), pivot: (0.0, 0.0),
             anchor: RECT { left: 1000, top: 1400, right: 1060, bottom: 1460 }, low: 0.0, open: 1.0, closing: false, motion: true,
-            hovered: None, top: None, off_since: None, last: Instant::now(), dock: 0, side: 0, surface: None, drawn: false,
+            hovered: None, pressed: None, top: None, off_since: None, last: Instant::now(), dock: 0, side: 0, surface: None, drawn: false,
         };
         f.layout(RECT { left: 0, top: 0, right: 2560, bottom: 1600 });
         f.open = 1.0;
@@ -843,12 +927,12 @@ mod tests {
         let mon = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
         for (side, anchor) in [(1i8, RECT { left: 4, top: 500, right: 100, bottom: 596 }), (-1, RECT { left: 1820, top: 980, right: 1916, bottom: 1076 })] {
             let cards: Vec<Card> = angles(4).into_iter().map(|angle| {
-                Card { hwnd: 0, pid: 0, img: Pixmap::new(232, 140).unwrap(), shadow: None, angle, lift: 0.0 }
+                Card { target: Target::default(), img: Pixmap::new(232, 140).unwrap(), shadow: None, angle, lift: 0.0 }
             }).collect();
             let mut f = Fan {
                 hwnd: HWND::default(), cards, s: 1.0, pos: (0, 0), size: (1, 1), pivot: (0.0, 0.0),
                 anchor, low: 0.0, open: 1.0, closing: false, motion: true,
-                hovered: None, top: None, off_since: None, last: Instant::now(), dock: 0, side, surface: None, drawn: false,
+                hovered: None, pressed: None, top: None, off_since: None, last: Instant::now(), dock: 0, side, surface: None, drawn: false,
             };
             f.layout(mon);
             f.open = 1.0;

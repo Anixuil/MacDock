@@ -364,6 +364,32 @@ fn windows_under(region: &RECT) -> Vec<(isize, RECT)> {
     s.out
 }
 
+// Row padding is driver-owned. Compare only the visible BGRA bytes against
+// the last normalized crop. Both alpha corrections below are idempotent.
+fn same_crop_pixels(pm: &Pixmap, w: u32, h: u32, src: &[u8], pitch: usize) -> bool {
+    let row = w as usize * 4;
+    pm.width() == w && pm.height() == h && pitch >= row
+        && pm.data().chunks_exact(row).enumerate()
+            .all(|(y, pixels)| src.get(y * pitch..y * pitch + row) == Some(pixels))
+}
+
+#[cfg(test)]
+mod crop_tests {
+    use super::*;
+
+    #[test]
+    fn matching_rows_ignore_padding_but_require_every_pixel_and_dimension() {
+        let pm = Pixmap::new(2, 2).unwrap();
+        let mut src = [0; 20];
+        src[8..12].fill(255);
+        assert!(same_crop_pixels(&pm, 2, 2, &src, 12));
+        assert!(!same_crop_pixels(&pm, 1, 4, &src, 12));
+        assert!(!same_crop_pixels(&pm, 2, 2, &src[..19], 12));
+        src[19] = 1;
+        assert!(!same_crop_pixels(&pm, 2, 2, &src, 12));
+    }
+}
+
 impl Captures {
     fn clear(&mut self) {
         self.caps.clear();
@@ -451,9 +477,9 @@ impl Captures {
     }
 
     /// Copy `r` (texture pixels) of `tex` to the CPU.
-    fn read(&mut self, tex: &ID3D11Texture2D, r: RECT) -> Option<Pixmap> {
+    fn read(&mut self, tex: &ID3D11Texture2D, r: RECT, previous: Option<Arc<Pixmap>>) -> Option<Arc<Pixmap>> {
         let (w, h) = ((r.right - r.left) as u32, (r.bottom - r.top) as u32);
-        let mut pm = Pixmap::new(w, h)?;
+        let mut pm;
         unsafe {
             if self.staging.as_ref().map(|s| (s.1, s.2)) != Some((w, h)) {
                 let d = D3D11_TEXTURE2D_DESC {
@@ -471,14 +497,23 @@ impl Captures {
             let mut m = D3D11_MAPPED_SUBRESOURCE::default();
             self.ctx.Map(st, 0, D3D11_MAP_READ, 0, Some(&mut m)).ok()?;
             let src = std::slice::from_raw_parts(m.pData as *const u8, m.RowPitch as usize * h as usize);
+            if let Some(last) = previous.filter(|p| same_crop_pixels(p, w, h, src, m.RowPitch as usize)) {
+                self.ctx.Unmap(st, 0);
+                return Some(last);
+            }
+            let Some(image) = Pixmap::new(w, h) else {
+                self.ctx.Unmap(st, 0);
+                return None;
+            };
+            pm = image;
             let row = w as usize * 4;
             let dst = pm.data_mut();
             let (mut any_alpha, mut any_colour) = (false, false);
             for y in 0..h as usize {
                 let s = &src[y * m.RowPitch as usize..][..row];
                 dst[y * row..][..row].copy_from_slice(s);
-                any_alpha |= s.chunks_exact(4).any(|p| p[3] != 0);
-                any_colour |= s.iter().any(|&b| b != 0);
+                any_alpha = any_alpha || s.chunks_exact(4).any(|p| p[3] != 0);
+                any_colour = any_colour || (!any_alpha && s.iter().any(|&b| b != 0));
             }
             self.ctx.Unmap(st, 0);
             // A blank opaque capture can mask the whole plate. For an
@@ -493,7 +528,7 @@ impl Captures {
                 dst.chunks_exact_mut(4).for_each(|p| p[3] = 255);
             }
         }
-        Some(pm)
+        Some(Arc::new(pm))
     }
 
     /// Bring the captures in line with the windows behind `region` (screen pixels) and re-read the strips
@@ -541,6 +576,7 @@ impl Captures {
             let (tw, th) = (l.w as i32, l.h as i32);
             drop(l);
             let cr = if panel { intersect(rect,&region).unwrap_or_default() } else { *rect };
+            let previous = cap.crop.as_ref().map(|(_, pm)| pm.clone());
             // the frame covers the window's visible frame bounds
             let crop = intersect(&cr, &region).and_then(|vis| {
                 let t = RECT {
@@ -548,12 +584,12 @@ impl Captures {
                     right: (vis.right - cr.left).clamp(0, tw), bottom: (vis.bottom - cr.top).clamp(0, th),
                 };
                 (t.right > t.left && t.bottom > t.top).then_some(())?;
-                let pm = self.read(&tex, t)?;
-                Some((RECT { left: cr.left + t.left, top: cr.top + t.top, right: cr.left + t.right, bottom: cr.top + t.bottom }, Arc::new(pm)))
+                let pm = self.read(&tex, t, previous)?;
+                Some((RECT { left: cr.left + t.left, top: cr.top + t.top, right: cr.left + t.right, bottom: cr.top + t.bottom }, pm))
             });
             let cap = self.caps.get_mut(h).unwrap();
             let same = match (&cap.crop, &crop) {
-                (Some((ra, a)), Some((rb, b))) => ra == rb && a.data() == b.data(),
+                (Some((ra, a)), Some((rb, b))) => ra == rb && (Arc::ptr_eq(a, b) || a.data() == b.data()),
                 (None, None) => true,
                 _ => false,
             };

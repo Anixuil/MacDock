@@ -19,6 +19,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::shell::wide;
 
+mod glass_light;
+
 /// A top-down 32 bpp DIB selected into a memory DC.
 pub struct Surface {
     dc: HDC,
@@ -103,12 +105,17 @@ impl Surface {
 
     /// [`present`](Self::present) with the whole window at `alpha` (fading it costs nothing this way).
     pub fn present_alpha(&self, hwnd: HWND, x: i32, y: i32, alpha: u8) {
+        let _ = self.try_present_alpha(hwnd, x, y, alpha);
+    }
+
+    /// 共享图层只有在 Windows 确认接收画面后才能接管源元素。
+    pub(crate) fn try_present_alpha(&self, hwnd: HWND, x: i32, y: i32, alpha: u8) -> bool {
         unsafe {
             let blend = BLENDFUNCTION { BlendOp: AC_SRC_OVER as u8, SourceConstantAlpha: alpha, AlphaFormat: AC_SRC_ALPHA as u8, ..Default::default() };
             let pos = POINT { x, y };
             let size = SIZE { cx: self.w as i32, cy: self.h as i32 };
             let src = POINT::default();
-            let _ = UpdateLayeredWindow(hwnd, HDC::default(), Some(&pos), Some(&size), self.dc, Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA);
+            UpdateLayeredWindow(hwnd, HDC::default(), Some(&pos), Some(&size), self.dc, Some(&src), COLORREF(0), Some(&blend), ULW_ALPHA).is_ok()
         }
     }
 
@@ -155,6 +162,16 @@ pub fn set_alpha(hwnd: HWND, alpha: u8) {
     }
 }
 
+/// GDI 的第 4 字节没有可靠的透明度值。复制到快照时直接补齐，避免先写回整张 DIB。
+pub(crate) fn copy_opaque_bgra(src: &[u8]) -> Vec<u8> {
+    let (pixels, tail) = src.as_chunks::<4>();
+    debug_assert!(tail.is_empty());
+    pixels.iter()
+        .map(|&pixel| (u32::from_le_bytes(pixel) | 0xff00_0000).to_le_bytes())
+        .collect::<Vec<_>>()
+        .into_flattened()
+}
+
 /// What is on screen at (x, y, w, h) right now (screen px), opaque.
 pub fn capture_screen(x: i32, y: i32, w: u32, h: u32) -> Option<Pixmap> {
     let mut sf = Surface::new(w, h)?;
@@ -164,11 +181,7 @@ pub fn capture_screen(x: i32, y: i32, w: u32, h: u32) -> Option<Pixmap> {
         ReleaseDC(HWND::default(), sdc);
         ok.ok()?;
     }
-    let mut v = sf.bytes().to_vec();
-    for p in v.chunks_exact_mut(4) {
-        p[3] = 255;
-    }
-    Pixmap::from_vec(v, IntSize::from_wh(w, h)?)
+    Pixmap::from_vec(copy_opaque_bgra(sf.bytes()), IntSize::from_wh(w, h)?)
 }
 
 impl Drop for Surface {
@@ -183,53 +196,110 @@ impl Drop for Surface {
 
 // Read only the immutable, already refracted background. No screen capture or
 // allocation per movement. Local coordinates in pixels, distinct from the DIB.
-pub fn moving_lens(dst:&mut PixmapMut,src:&Pixmap,origin:(i32,i32),focus:(f32,f32),
-                   bounds:(f32,f32,f32,f32),dpi:f32,power:f32) {
-    if power<=0. {return}
-    let (left,top,w,h)=bounds;
-    let (cx,cy)=focus;
-    let (ox,oy)=origin;
-    let width=dst.width() as i32;
-    let height=dst.height() as i32;
-    let stride=src.width() as i32;
-    let rad=112.*dpi;
-    let lo=((cx-rad).floor() as i32).max(0).max(ox);
-    let hi=((cx+rad).ceil() as i32).min(width).min(ox+stride);
-    let data=src.data();
-    let out=dst.data_mut();
-    for y in (top.floor() as i32).max(oy).max(0)..((top+h).ceil() as i32).min(height).min(oy+src.height() as i32) {
-        let v=(y as f32+0.5-top)/h;
-        let dy=y as f32+0.5-cy;
-        let edge=v.min(1.-v).max(0.);
-        let rim=(1.-edge*12.).max(0.).powi(2);
-        for x in lo..hi {
-            let dx=x as f32+0.5-cx;
-            let u=dx/rad;
-            let fall=(1.-u*u-(dy/rad).powi(2)).max(0.).powi(2)*power;
-            if fall<0.001 {continue}
-            let i=((y*width+x)*4) as usize;
-            if data[(((y-oy)*stride+x-ox)*4+3) as usize]<8 {continue}
-            let alpha=out[i+3] as f32;
-            if alpha<8. {continue}
-            let sx=(x-ox) as f32-dx*0.12*fall;
-            let sy=(y-oy) as f32-dy*0.19*fall;
-            let (ix,iy)=(sx.floor() as i32,sy.floor() as i32);
-            if ix<0 || ix+1>=stride || iy<0 || iy+1>=src.height() as i32 {continue}
-            let j=((iy*stride+ix)*4) as usize;
-            let k=j+stride as usize*4;
-            let (fx,fy)=(sx-ix as f32,sy-iy as f32);
-            // No painted stripe through the centre. Reflect only along the
-            // two lips, with a common horizontal centre at every height.
-            let gleam=rim*fall*(if v<0.5 {0.31}else{0.17});
-            let shade=(1.-(edge-0.085).abs()*16.).max(0.)*fall*0.055;
-            let ends=((x as f32-left).min(left+w-x as f32)/(h*0.45)).clamp(0.,1.);
-            for c in 0..3 {
-                let mix=|a:usize|data[a+c] as f32*(1.-fx)+data[a+c+4] as f32*fx;
-                let sample=mix(j)*(1.-fy)+mix(k)*fy;
-                let base=out[i+c] as f32;
-                let bent=(base+(sample-base)*fall*ends)*(1.-shade);
-                out[i+c]=(bent+(alpha-bent)*gleam*[1.,0.93,0.81][c]).min(alpha).round() as u8;
+/// 按列分块复用横向衰减和折射偏移。只读取不可变的玻璃底图，每次移动不分配堆内存。
+pub fn moving_lens(dst: &mut PixmapMut, src: &Pixmap, origin: (i32, i32), focus: (f32, f32),
+                   bounds: (f32, f32, f32, f32), dpi: f32, power: f32) {
+    const TILE: usize = 128;
+    const MIN_FALL: f32 = 0.001;
+    if power < MIN_FALL { return; }
+    let (left, top, w, h) = bounds;
+    let (cx, cy) = focus;
+    let (ox, oy) = origin;
+    let width = dst.width() as i32;
+    let height = dst.height() as i32;
+    let stride = src.width() as i32;
+    let rows = src.height() as i32;
+    let rad = 112. * dpi;
+    // 先裁到源、目标的交集，再计算相对下标，允许玻璃部分移出窗口。
+    let lo = ((cx - rad).floor() as i32).max(0).max(ox);
+    let hi = ((cx + rad).ceil() as i32).min(width).min(ox + stride);
+    let y0 = (top.floor() as i32).max(oy).max(0);
+    let y1 = ((top + h).ceil() as i32).min(height).min(oy + rows);
+    if lo >= hi || y0 >= y1 { return; }
+    let data = src.data().as_chunks::<4>().0;
+    let out = dst.data_mut().as_chunks_mut::<4>().0;
+    let mut columns = [(0f32, 0f32, 0f32, 0f32); TILE];
+    for first in (lo..hi).step_by(TILE) {
+        let len = (hi - first).min(TILE as i32) as usize;
+        for (i, col) in columns[..len].iter_mut().enumerate() {
+            let x = first + i as i32;
+            let dx = x as f32 + 0.5 - cx;
+            let u = dx / rad;
+            let ends = ((x as f32 - left).min(left + w - x as f32) / (h * 0.45)).clamp(0., 1.);
+            *col = (1. - u * u, (x - ox) as f32, dx * 0.12, ends);
+        }
+        for y in y0..y1 {
+            let v = (y as f32 + 0.5 - top) / h;
+            let dy = y as f32 + 0.5 - cy;
+            let edge = v.min(1. - v).max(0.);
+            let rim = (1. - edge * 12.).max(0.).powi(2);
+            let shadow = (1. - (edge - 0.085).abs() * 16.).max(0.);
+            let vertical = (dy / rad).powi(2);
+            let start = (y - oy) as usize * stride as usize + (first - ox) as usize;
+            let dest = y as usize * width as usize + first as usize;
+            let line = out[dest..dest + len].iter_mut().zip(&data[start..start + len]);
+            for ((px, source), &(strength, source_x, offset, ends)) in line.zip(&columns) {
+                let fall = (strength - vertical).max(0.).powi(2) * power;
+                if fall < MIN_FALL || px[3] < 8 || source[3] < 8 { continue; }
+                let alpha = px[3] as f32;
+                let sx = source_x - offset * fall;
+                let sy = (y - oy) as f32 - dy * 0.19 * fall;
+                // 负坐标不可直接截断成 0，双线性采样需要右侧和下一行各一个像素。
+                if sx < 0. || sy < 0. { continue; }
+                let (ix, iy) = (sx as i32, sy as i32);
+                if ix >= stride - 1 || iy >= rows - 1 { continue; }
+                let (fx, fy) = (sx - ix as f32, sy - iy as f32);
+                let j = iy as usize * stride as usize + ix as usize;
+                let k = j + stride as usize;
+                let upper = &data[j..j + 2];
+                let lower = &data[k..k + 2];
+                let gleam = rim * fall * (if v < 0.5 { 0.31 } else { 0.17 });
+                let shade = shadow * fall * 0.055;
+                for c in 0..3 {
+                    let a = upper[0][c] as f32 * (1. - fx) + upper[1][c] as f32 * fx;
+                    let b = lower[0][c] as f32 * (1. - fx) + lower[1][c] as f32 * fx;
+                    let sample = a * (1. - fy) + b * fy;
+                    let base = px[c] as f32;
+                    let bent = base + (sample - base) * fall * ends;
+                    let color = if shadow > 0. || rim > 0. {
+                        let shaded = bent * (1. - shade);
+                        shaded + (alpha - shaded) * gleam * [1., 0.93, 0.81][c]
+                    } else { bent }.min(alpha);
+                    // 0.5 前一个浮点数直接加 0.5 会进位，先单独处理更小的数。
+                    px[c] = if color < 0.5 { 0 } else { (color + 0.5) as u8 };
+                }
             }
+        }
+    }
+}
+
+#[test]
+fn moving_lens_matches_full_frame_across_clipped_tiles() {
+    // 同一玻璃先画完整图，再以负原点画裁剪区域；分块起点改变也不能留下接缝。
+    let mut src = Pixmap::new(515, 113).unwrap();
+    for (i, px) in src.data_mut().chunks_exact_mut(4).enumerate() {
+        let a = [0u8, 7, 8, 111, 252, 255][(i / 17) % 6];
+        px.copy_from_slice(&[(i as u8).min(a), ((i / 5) as u8).min(a), a / 2, a]);
+    }
+    for (dpi, dx, dy) in [(1., 177, 2), (1.25, 139, 1), (1.5, 128, 5), (1.75, 93, 0), (2.5, 37, 3)] {
+        let mut full = src.clone();
+        let mut cut = Pixmap::new(515 - dx - 8, 113 - dy - 2).unwrap();
+        let stride = cut.width() as usize * 4;
+        let crop = |row: usize| ((row + dy as usize) * 515 + dx as usize) * 4;
+        for (row, line) in cut.data_mut().chunks_exact_mut(stride).enumerate() {
+            line.copy_from_slice(&src.data()[crop(row)..][..stride]);
+        }
+        moving_lens(&mut full.as_mut(), &src, (0, 0), (259.375, 48.75), (0.25, 0.5, 514.5, 112.), dpi, 0.93);
+        moving_lens(&mut cut.as_mut(), &src, (-(dx as i32), -(dy as i32)),
+            (259.375 - dx as f32, 48.75 - dy as f32), (0.25 - dx as f32, 0.5 - dy as f32, 514.5, 112.), dpi, 0.93);
+        assert!(full.data() != src.data());
+        for (row, line) in cut.data().chunks_exact(stride).enumerate() {
+            assert!(line == &full.data()[crop(row)..][..stride], "scale {dpi}, row {row}");
+        }
+        for (old, new) in src.data().chunks_exact(4).zip(full.data().chunks_exact(4)) {
+            assert_eq!(old[3], new[3]);
+            if old[3] < 8 { assert_eq!(old, new); }
+            assert!(new[..3].iter().all(|&v| v <= new[3]));
         }
     }
 }
@@ -285,6 +355,10 @@ pub fn glass_light(pm:&mut PixmapMut, tf:tiny_skia::Transform, rect:(f32,f32,f32
         let (red,g,b,a)=color;
         for (edge,alpha) in [(false,a),(true,rim)] {
             if alpha==0 {continue}
+            // 大面积径向光只插值透明度，描边和复杂变换仍走原来的抗锯齿着色器。
+            if !edge && glass_light::fill(pm, &path, tf, pt, radius, [b,g,red], alpha) {
+                continue;
+            }
             let stop=|t,k|GradientStop::new(t,Color::from_rgba8(b,g,red,k));
             let Some(shader)=RadialGradient::new(pt,pt,radius,
                 vec![stop(0.,alpha),stop(0.46,alpha/2),stop(1.,0)],SpreadMode::Pad,Transform::identity()) else {continue};
@@ -1038,14 +1112,19 @@ pub fn rrect_shadow(x: f32, y: f32, w: f32, h: f32, r: f32, radius: f32, rgba: (
 /// Three box blurs ≈ a gaussian with sigma ≈ radius / 2. Works on premultiplied data, all four channels.
 /// `src` over `dst` at (x, y), premultiplied; opaque pixels are copied straight.
 pub fn blit_over(dst: &mut tiny_skia::PixmapMut, src: &Pixmap, x: i32, y: i32) {
+    blit_corner(dst, src, x, y, src.width(), src.height());
+}
+
+/// Copy the active top-left rectangle of a reusable, potentially larger pixmap.
+pub(crate) fn blit_corner(dst: &mut PixmapMut, src: &Pixmap, x: i32, y: i32, w: u32, h: u32) {
     let (dw, dh, sw, sh) = (dst.width() as i32, dst.height() as i32, src.width() as i32, src.height() as i32);
-    let (x0, x1) = (x.max(0), (x + sw).min(dw));
+    let (x0, x1) = (x.max(0), (x + sw.min(w as i32)).min(dw));
     if x0 >= x1 {
         return;
     }
     let sd = src.data();
     let dd = dst.data_mut();
-    for sy in 0..sh {
+    for sy in 0..sh.min(h as i32) {
         let ty = y + sy;
         if ty < 0 || ty >= dh {
             continue;
@@ -1107,6 +1186,52 @@ pub fn shade_wash(pm: &mut Pixmap, top: f32, h: f32, shade: (u8, u8, u8, u8), a0
 
 /// `src` over `dst` (same size, premultiplied): fast when `src` is mostly empty, like the layer of icons over the dock glass.
 pub fn over_sparse(dst: &mut [u8], src: &[u8]) {
+    // Process four BGRA pixels at once. The Dock composites this plane on every
+    // moving frame, even when most of the area above the icons is transparent.
+    #[cfg(target_arch = "x86_64")]
+    let (dst, src) = {
+        use std::arch::x86_64::*;
+        let bytes = dst.len().min(src.len()) / 16 * 16;
+        let (target, dst_tail) = dst.split_at_mut(bytes);
+        let (source, src_tail) = src.split_at(bytes);
+        for (d, s) in target.chunks_exact_mut(16).zip(source.chunks_exact(16)) {
+            // SAFETY: SSE2 is part of x86-64. Both unaligned loads and the
+            // store stay inside their own complete, non-overlapping chunks.
+            unsafe {
+                let fg = _mm_loadu_si128(s.as_ptr().cast());
+                let alpha = _mm_srli_epi32::<24>(fg);
+                let empty = _mm_cmpeq_epi32(alpha, _mm_setzero_si128());
+                if _mm_movemask_epi8(empty) == 0xffff {
+                    continue;
+                }
+                let inv = _mm_sub_epi32(_mm_set1_epi32(255), alpha);
+                if _mm_movemask_epi8(_mm_cmpeq_epi32(inv, _mm_setzero_si128())) == 0xffff {
+                    _mm_storeu_si128(d.as_mut_ptr().cast(), fg);
+                    continue;
+                }
+
+                // Each pixel has two pairs of 16-bit lanes, B/R and G/A.
+                // For 0 <= x <= 255², ((x + 128) * 257) >> 16 rounds x / 255 exactly.
+                let weight = _mm_or_si128(inv, _mm_slli_epi32::<16>(inv));
+                let scale = |pair| {
+                    let product = _mm_mullo_epi16(pair, weight);
+                    _mm_mulhi_epu16(_mm_add_epi16(product, _mm_set1_epi16(128)), _mm_set1_epi16(257))
+                };
+                let bg = _mm_loadu_si128(d.as_ptr().cast());
+                let br = scale(_mm_and_si128(bg, _mm_set1_epi16(255)));
+                let ga = scale(_mm_srli_epi16::<8>(bg));
+                let under = _mm_or_si128(br, _mm_slli_epi16::<8>(ga));
+                let result = _mm_add_epi8(under, _mm_andnot_si128(empty, fg));
+                _mm_storeu_si128(d.as_mut_ptr().cast(), result);
+            }
+        }
+        (dst_tail, src_tail)
+    };
+    over_scalar(dst, src);
+}
+
+// The final one to three pixels of a clipped row, and the portable fallback.
+fn over_scalar(dst: &mut [u8], src: &[u8]) {
     for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
         let a = s[3] as u32;
         if a == 0 {
@@ -1273,61 +1398,116 @@ pub fn shrink(mut img: Pixmap, w: u32) -> Pixmap {
     img
 }
 
-/// Integrate the original premultiplied pixels over the destination grid.
-/// Each source texel spans at most two columns and two rows. No per-frame
-/// allocations or intermediate rounding; outside the artwork is transparent.
-pub(crate) fn sample_icon(src:&Pixmap, dst:&mut Pixmap, x:f32, y:f32, side:f32) {
-    let n=src.width() as usize;
-    let stride=dst.width() as usize;
-    debug_assert!(n<=192 && src.height()==src.width() && side<=n as f32);
-    debug_assert!(stride >= (x+side).ceil() as usize && dst.height() >= (y+side).ceil() as u32);
-    let scale=side/n as f32;
-    let split=|start:f32,i:usize| {
-        let pos=start+i as f32*scale;
-        let j=pos.floor() as usize;
-        let end=start+(i+1) as f32*scale;
-        let edge=j as f32+1.;
-        (j,end.min(edge)-pos,(end-edge).max(0.))
+/// 对预乘像素做面积采样。仅最终写入时取整，复用两个行缓冲区。
+pub(crate) fn sample_icon(src: &Pixmap, dst: &mut Pixmap, x: f32, y: f32, side: f32) {
+    let n = src.width() as usize;
+    let stride = dst.width() as usize;
+    debug_assert!(n <= 192 && src.height() == src.width() && side <= n as f32);
+    debug_assert!(stride >= (x + side).ceil() as usize && dst.height() >= (y + side).ceil() as u32);
+    let scale = side / n as f32;
+    let split = |start: f32, i: usize| {
+        let pos = start + i as f32 * scale;
+        let j = pos.floor() as usize;
+        let end = start + (i + 1) as f32 * scale;
+        let edge = j as f32 + 1.;
+        // 保留符号，恰好走到整数边界也能在本轮结束输出行。
+        (j, end.min(edge) - pos, end - edge)
     };
-    let mut cols=[(0usize,0f32,0f32);192];
-    for (i,col) in cols[..n].iter_mut().enumerate() {*col=split(x,i);}
-    let mut line=[[0f32;4];193];
-    let mut sum=[[0f32;4];193];
-    let out=dst.data_mut();
+    let mut cols = [(0usize, 0f32, 0f32); 192];
+    for (i, col) in cols[..n].iter_mut().enumerate() {
+        let (j, left, right) = split(x, i);
+        *col = (j, left, right.max(0.));
+    }
+
+    let count = (x + side).ceil() as usize;
+    let mut line = [[0f32; 4]; 194]; // 192 个源像素、亚像素余量和最后一次写入的相邻列
+    let mut sum = [0f32; 193 * 4];
+    let sum = &mut sum[..count * 4];
+    let out = dst.data_mut();
     out.fill(0);
-    let count=(x+side).ceil() as usize;
-    let emit=|out:&mut [u8],row:usize,buf:&[[f32;4]]| {
-        for (p,v) in out[row*stride*4..].chunks_exact_mut(4).zip(&buf[..count]) {
-            for k in 0..4 {p[k]=(v[k]+0.5) as u8;}
-        }
-    };
-    let mut row=0;
-    for (i,pixels) in src.data().chunks_exact(n*4).enumerate() {
-        line[..count].fill([0.;4]);
-        for (p,&(j,a,b)) in pixels.chunks_exact(4).zip(&cols[..n]) {
+    let mut row = 0;
+    for (i, pixels) in src.data().chunks_exact(n * 4).enumerate() {
+        // 源像素宽度至多为 1。首次跨入右列之前它只可能收到零，直接覆写即可。
+        line[cols[0].0] = [0.; 4];
+        for (p, &(j, left, right)) in pixels.chunks_exact(4).zip(&cols[..n]) {
+            let pair = &mut line[j..j+2];
             for k in 0..4 {
-                line[j][k]+=p[k] as f32*a;
-                line[j+1][k]+=p[k] as f32*b;
+                let value = p[k] as f32;
+                pair[0][k] += value * left;
+                pair[1][k] = value * right;
             }
         }
-        let (j,a,b)=split(y,i);
-        if row!=j {
-            emit(out,row,&sum);
-            sum[..count].fill([0.;4]);
-            row=j;
-        }
-        for t in 0..count {
-            for k in 0..4 {sum[t][k]+=line[t][k]*a;}
-        }
-        if b>0. {
-            emit(out,row,&sum);
-            row+=1;
-            for t in 0..count {
-                for k in 0..4 {sum[t][k]=line[t][k]*b;}
+        let (j, upper, lower) = split(y, i);
+        let channels = line[..count].as_flattened();
+        row = j;
+        if lower >= 0. {
+            // 一次连续扫描完成当前行，并留下下一行的第一份贡献。
+            let output = &mut out[row * stride * 4..];
+            for ((p, acc), &value) in output.iter_mut().zip(sum.iter_mut()).zip(channels) {
+                *p = (*acc + value * upper + 0.5) as u8;
+                *acc = value * lower;
+            }
+            row += 1;
+        } else {
+            for (acc, &value) in sum.iter_mut().zip(channels) {
+                *acc += value * upper;
             }
         }
     }
-    emit(out,row,&sum);
+    // 最后一行可能只有部分覆盖；恰好填满时余量为零。
+    for (p, &value) in out[row * stride * 4..].iter_mut().zip(sum.iter()) {
+        *p = (value + 0.5) as u8;
+    }
+}
+
+#[test]
+fn icon_sampling_matches_area_integrals_across_fractional_edges() {
+    // 参考路径按实际覆盖的目标格逐次累加，独立于生产路径的两行复用和跨界判断。
+    for (size, side, x, y) in [
+        (59u32, 38f32, 0f32, 0f32),
+        (74, 47.5, 0.5, 0.125),
+        (89, 57.25, 0.015625, 0.984375),
+        (118, 76., 0.875, 0.25),
+        (118, 117.8, 0.28125, 0.59375),
+        (148, 95., 0.984375, 0.015625),
+        (177, 114.125, 0.125, 0.5),
+        (192, 192., 1., 1.),
+    ] {
+        let mut src = Pixmap::new(size, size).unwrap();
+        for (i, p) in src.data_mut().chunks_exact_mut(4).enumerate() {
+            let a = [0u8, 255, 79, 255, 128][i % 5];
+            p.copy_from_slice(&[(i as u8).min(a), ((i / size as usize) as u8).min(a), a / 2, a]);
+        }
+        let scale = side / size as f32;
+        let width = size as usize + 1;
+        let mut expected = vec![[0f32; 4]; width * width];
+        let mut line = vec![[0f32; 4]; width];
+        for (row, source) in src.data().chunks_exact(size as usize * 4).enumerate() {
+            line.fill([0.; 4]);
+            for (i, p) in source.chunks_exact(4).enumerate() {
+                let left = x + i as f32 * scale;
+                let right = x + (i + 1) as f32 * scale;
+                for j in left.floor() as usize..right.ceil() as usize {
+                    let weight = right.min(j as f32 + 1.) - left.max(j as f32);
+                    for k in 0..4 { line[j][k] += p[k] as f32 * weight; }
+                }
+            }
+            let top = y + row as f32 * scale;
+            let bottom = y + (row + 1) as f32 * scale;
+            for j in top.floor() as usize..bottom.ceil() as usize {
+                let weight = bottom.min(j as f32 + 1.) - top.max(j as f32);
+                for i in 0..width {
+                    for k in 0..4 { expected[j * width + i][k] += line[i][k] * weight; }
+                }
+            }
+        }
+        let mut dst = Pixmap::new(width as u32, width as u32).unwrap();
+        dst.data_mut().fill(197);
+        sample_icon(&src, &mut dst, x, y, side);
+        for (i, (pixel, sum)) in dst.data().chunks_exact(4).zip(expected).enumerate() {
+            assert_eq!(pixel, sum.map(|v| (v + 0.5) as u8), "{size} -> {side}, pixel {i}");
+        }
+    }
 }
 
 #[test]
@@ -1602,6 +1782,62 @@ pub fn save_png(path: &str, w: u32, h: u32, bgra: &[u8]) -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn sparse_blend_matches_every_alpha_and_unaligned_tail() {
+        // Exercise every (destination channel, source alpha) pair, with
+        // different neighbouring alphas and an unaligned start on both sides.
+        let mut src = vec![23; 3];
+        let mut dst = vec![37; 5];
+        for channel in 0..=255u8 {
+            for alpha in 0..=255u8 {
+                src.extend([alpha, alpha / 3, alpha / 2, alpha]);
+                dst.extend([channel, 255 - channel, channel / 2, channel]);
+            }
+        }
+        // Include nonzero RGB under a fully transparent pixel in a mixed block.
+        src.extend([1, 2, 3, 0, 1, 2, 3, 4, 10, 20, 30, 255, 40, 40, 40, 128]);
+        dst.extend([75; 16]);
+        for tail in 0..16 {
+            let mut reference = dst.clone();
+            let mut actual = dst.clone();
+            let end = src.len() - 16 + tail;
+            over_scalar(&mut reference[5..], &src[3..end]);
+            over_sparse(&mut actual[5..], &src[3..end]);
+            assert!(actual == reference, "tail {tail}");
+        }
+        let mut reference = dst.clone();
+        over_scalar(&mut reference[5..], &src[3..]);
+        over_sparse(&mut dst[5..], &src[3..]);
+        assert!(dst == reference);
+    }
+
+    #[test]
+    fn dock_overlay_matches_scalar_compositing() {
+        // Synthetic glass, a large transparent margin, opaque icon centres and
+        // translucent edges. No live windows or screen captures are required.
+        const WIDTH: usize = 2048;
+        let mut layer = vec![0u8; WIDTH * 256 * 4];
+        for (index, px) in layer.chunks_exact_mut(4).enumerate() {
+            let (x, y) = (index % WIDTH % 96, index / WIDTH);
+            if (8..88).contains(&x) && (140..220).contains(&y) {
+                let a = if (12..84).contains(&x) && (144..216).contains(&y) { 255 } else { 103 };
+                px.copy_from_slice(&[a / 3, a, a / 2, a]);
+            }
+        }
+        let run = |blend: fn(&mut [u8], &[u8])| {
+            let mut pixels = vec![120u8; layer.len()];
+            let start = std::time::Instant::now();
+            for _ in 0..if cfg!(debug_assertions) { 1 } else { 32 } {
+                blend(std::hint::black_box(&mut pixels), std::hint::black_box(&layer));
+            }
+            (pixels, start.elapsed())
+        };
+        let (old, scalar) = run(over_scalar);
+        let (new, batched) = run(over_sparse);
+        assert!(old == new);
+        eprintln!("2048x256 Dock overlay: scalar {scalar:?}, batched {batched:?}");
+    }
+
     /// The first blur, one window per column, kept to check the faster one against.
     fn blur_reference(pm: &mut Pixmap, radius: f32) {
         let r = ((radius / 2.0) * 0.9).round().max(1.0) as usize;
@@ -1855,32 +2091,84 @@ fn icon_glow_favours_the_mark() {
 
 /// Two soft lobes provide a contact shadow and the tint of the icon
 /// reflected in the lower glass. No masks, temporary bitmaps or blur passes.
-pub(crate) fn icon_contact(pm:&mut tiny_skia::PixmapMut,center:(f32,f32),size:f32,
-                           rgb:[u8;3],opacity:f32) {
-    if size<5. || opacity<=0. {return;}
-    let (x,y)=center;
-    let (rx,ry)=(size*0.60,size*0.193);
-    let saturation=(rgb[0].max(rgb[1]).max(rgb[2])-rgb[0].min(rgb[1]).min(rgb[2])) as f32/255.;
-    let w=pm.width() as usize;
-    let h=pm.height() as usize;
-    let d=pm.data_mut();
-    for j in (y-ry) as usize..((y+ry*1.7).ceil() as usize).min(h) {
-        let v=(j as f32+0.5-y)/ry;
-        let shade=(1.-v*v).max(0.)*0.23;
-        let light=(1.-(v-0.79).powi(2)).max(0.)*(0.075+0.16*saturation)
-            +(1.-((v-1.37)*3.6).powi(2)).max(0.)*0.26*saturation;
-        for i in (x-rx) as usize..((x+rx).ceil() as usize).min(w) {
-            let u=(i as f32+0.5-x)/rx;
-            let weight=(1.-u*u).max(0.).powi(2)*opacity;
-            let a=((shade+light)*weight*255.) as u16;
-            if a==0 {continue;}
-            let p=&mut d[(j*w+i)*4..][..4];
-            for k in 0..3 {
-                let glow=((rgb[k] as f32*light*weight).round() as u16).min(a);
-                p[k]=((glow+(p[k] as u16*(255-a)+127)/255).min(255)) as u8;
-            }
-            p[3]=(a+(p[3] as u16*(255-a)+127)/255) as u8;
+/// 阴影横向权重与行无关。按固定列块复用，兼容负坐标裁剪和大尺寸图标。
+pub(crate) fn icon_contact(pm: &mut tiny_skia::PixmapMut, center: (f32, f32), size: f32,
+                           rgb: [u8; 3], opacity: f32) {
+    if size < 5. || opacity <= 0. { return; }
+    let (x, y) = center;
+    let (rx, ry) = (size * 0.60, size * 0.193);
+    let saturation = (rgb[0].max(rgb[1]).max(rgb[2]) - rgb[0].min(rgb[1]).min(rgb[2])) as f32 / 255.;
+    let width = pm.width() as usize;
+    let left = (x - rx) as usize;
+    let right = ((x + rx).ceil() as usize).min(width);
+    let top = (y - ry) as usize;
+    let bottom = ((y + ry * 1.7).ceil() as usize).min(pm.height() as usize);
+    if left >= right || top >= bottom { return; }
+    let pixels = pm.data_mut().as_chunks_mut::<4>().0;
+    let mut weights = [0f32; 160];
+    for start in (left..right).step_by(weights.len()) {
+        let len = (right - start).min(weights.len());
+        for (offset, weight) in weights[..len].iter_mut().enumerate() {
+            let u = ((start + offset) as f32 + 0.5 - x) / rx;
+            *weight = (1. - u * u).max(0.).powi(2) * opacity;
         }
+        for j in top..bottom {
+            let v = (j as f32 + 0.5 - y) / ry;
+            let shade = (1. - v * v).max(0.) * 0.23;
+            let light = (1. - (v - 0.79).powi(2)).max(0.) * (0.075 + 0.16 * saturation)
+                + (1. - ((v - 1.37) * 3.6).powi(2)).max(0.) * 0.26 * saturation;
+            let tint = rgb.map(|c| c as f32 * light);
+            let line = &mut pixels[j * width + start..][..len];
+            for (p, &weight) in line.iter_mut().zip(&weights) {
+                let a = ((shade + light) * weight * 255.) as u16;
+                if a == 0 { continue; }
+                let [b, g, r] = tint.map(|channel| {
+                    let value = channel * weight;
+                    if value < 0.5 { 0 } else { ((value + 0.5) as u16).min(a) }
+                });
+                for (dest, src) in p.iter_mut().zip([b, g, r, a]) {
+                    *dest = (src + (*dest as u16 * (255 - a) + 127) / 255) as u8;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn icon_contact_matches_direct_blend_with_clipped_overlapping_icons() {
+    let mut expected = Pixmap::new(345, 85).unwrap();
+    for (i, p) in expected.data_mut().chunks_exact_mut(4).enumerate() {
+        let a = [0u8, 7, 177, 255][i % 4];
+        p.copy_from_slice(&[a / 3, (i as u8).min(a), a / 2, a]);
+    }
+    let mut actual = expected.clone();
+    for ((x, y), size, tint, opacity) in [
+        ((-17.25f32, 27.5f32), 76f32, [255u8, 12, 66], 0.77f32),
+        ((50.75, -3.5), 117.8, [22, 192, 244], 0.91),
+        ((103.125, 29.), 95.25, [248, 241, 126], 0.63),
+        ((185.625, 53.), 214., [65, 65, 65], 1.),
+        ((342.25, 77.75), 117.8, [0, 210, 168], 0.88),
+    ] {
+        icon_contact(&mut actual.as_mut(), (x, y), size, tint, opacity);
+        let saturation = (*tint.iter().max().unwrap() - *tint.iter().min().unwrap()) as f32 / 255.;
+        let (rx, ry) = (size * 0.60, size * 0.193);
+        for (index, p) in expected.data_mut().chunks_exact_mut(4).enumerate() {
+            let (i, j) = (index % 345, index / 345);
+            if j < (y - ry) as usize || j >= (y + ry * 1.7).ceil() as usize { continue; }
+            let u = (i as f32 + 0.5 - x) / rx;
+            let v = (j as f32 + 0.5 - y) / ry;
+            let weight = (1. - u * u).max(0.).powi(2) * opacity;
+            let shade = (1. - v * v).max(0.) * 0.23;
+            let light = (1. - (v - 0.79).powi(2)).max(0.) * (0.075 + 0.16 * saturation)
+                + (1. - ((v - 1.37) * 3.6).powi(2)).max(0.) * 0.26 * saturation;
+            let a = ((shade + light) * weight * 255.) as u16;
+            for k in 0..3 {
+                let glow = ((tint[k] as f32 * light * weight).round() as u16).min(a);
+                p[k] = (glow + (p[k] as u16 * (255 - a) + 127) / 255).min(255) as u8;
+            }
+            p[3] = (a + (p[3] as u16 * (255 - a) + 127) / 255) as u8;
+        }
+        assert!(actual.data() == expected.data(), "size {size}, origin {x}, {y}");
     }
 }
 
@@ -1888,54 +2176,148 @@ pub(crate) fn icon_contact(pm:&mut tiny_skia::PixmapMut,center:(f32,f32),size:f3
 /// the cached glass only; no second surface and no reads from the icon layer.
 pub fn dock_band(height:f32)->f32 {(height*0.17).clamp(5.,12.)}
 
-pub fn finish_dock(pm:&mut Pixmap,top:f32,h:f32) {
-    let w=pm.width() as usize;
-    let rows=pm.height() as usize;
-    if w<4 || rows<4 {return;}
-    // Read the undistorted middle scanline before icons are composited.
-    // This also leaves a clear transmission band without allocating a copy.
-    let mid=rows/2;
-    let (upper,tail)=pm.data_mut().split_at_mut(mid*w*4);
-    let (scene,lower)=tail.split_at_mut(w*4);
-    let band=h.min(w as f32).max(1.);
-    let offset=(band*0.32).round() as usize;
-    for (j,row) in upper.chunks_exact_mut(w*4).enumerate()
-        .chain(lower.chunks_exact_mut(w*4).enumerate().map(|(j,r)|(j+mid+1,r))) {
-        let v=((j as f32+0.5-top)/h.max(1.)).clamp(0.,1.);
-        if (0.24..=0.76).contains(&v) {continue;}
-        let sky=(1.-v/0.24).max(0.);
-        let floor=((v-0.76)/0.24).max(0.).powi(2);
-        let grazing=sky+floor;
-        let reach=(offset as f32*grazing).round() as usize;
-        let u0=0.16;
-        let u1=0.81;
-        let inv=1./w as f32;
-        for (i,px) in row.chunks_exact_mut(4).enumerate() {
-            let a=px[3] as i32;
-            if a==0 {continue;}
-            let u=(i as f32+0.5)*inv;
-            // Two broad grazing lobes with opposite incidence on the lower lip.
-            let key=(1.-((u-u0)*3.8).powi(2)).max(0.).powi(2);
-            let fill=(1.-((u-u1)*4.5).powi(2)).max(0.).powi(2);
-            let near=if v<0.5 {i.saturating_sub(reach)} else {(i+reach).min(w-1)};
-            let env=&scene[near*4..][..4];
-            let luma=(env[0] as f32+2.*env[1] as f32+env[2] as f32)/1020.;
-            let focus=(1.-((v-0.957+0.009*fill)*28.).powi(2)).max(0.);
-            // A broad, slightly bowed sky reflection and a narrower lower
-            // return give even flat wallpaper a visible change of curvature.
-            let ridge=(1.-((v-0.126-0.032*key+0.016*fill)*8.).powi(2)).max(0.).powi(2);
-            let caustic=(1.-((v-0.929-0.022*fill+0.018*key)*43.).powi(2)).max(0.).powi(2);
-            let spec=sky*(6.+42.*key+13.*fill)+floor*(3.+7.*fill)
-                +focus*(15.+25.*fill+16.*key)+ridge*(1.+3.*key)
-                +caustic*(3.+46.*fill+19.*key);
-            let light=(spec*(1.06-0.64*luma)).round() as i32;
-            let shade=((floor*39.*(1.-0.85*focus)+sky*8.+ridge*5.)*(0.42+1.32*luma)).round() as i32;
-            let reflect=(grazing*54.+focus*59.).round() as i32;
+/// 玻璃中线保留原色，每列只取一次环境亮度和水平光照。上下两条反射带使用不同光源。
+pub fn finish_dock(pm: &mut Pixmap, top: f32, h: f32) {
+    let w = pm.width() as usize;
+    let rows = pm.height() as usize;
+    if w < 4 || rows < 4 { return; }
+
+    struct Column {
+        key: f32,
+        fill: f32,
+        sky: f32,
+        ridge: f32,
+        floor: f32,
+        focus: f32,
+        caustic: f32,
+        env: [u8; 4],
+        light: f32,
+        shade: f32,
+    }
+
+    // 正数中，0.5 的前一个 f32 加上 0.5 会舍入至 1，因此先单独处理小于 0.5 的值。
+    #[inline]
+    fn intensity(value: f32) -> i32 {
+        if value < 0.5 { 0 } else { (value + 0.5) as i32 }
+    }
+
+    #[inline]
+    fn blend(px: &mut [u8], sample: &Column, spec: f32, shadow: f32, reflect: i32) {
+        let a = px[3] as i32;
+        let env = sample.env;
+        let light = intensity(spec * sample.light);
+        let shade = intensity(shadow * sample.shade);
+        if a == 255 && env[3] == 255 {
+            // 不透明区域的反射项正好是环境色与当前色之差，可合并三个通道共享的系数。
+            let loss = light + shade + reflect;
             for k in 0..3 {
-                let c=px[k] as i32;
-                let reflected=(env[k] as i32*a-c*env[3] as i32)/255;
-                px[k]=(c+((a-c)*light-c*shade+reflected*reflect)/256).clamp(0,a) as u8;
+                let c = px[k] as i32;
+                let delta = 255 * light + env[k] as i32 * reflect - c * loss;
+                px[k] = (c + delta / 256).clamp(0, 255) as u8;
             }
+        } else {
+            for k in 0..3 {
+                let c = px[k] as i32;
+                let reflected = (env[k] as i32 * a - c * env[3] as i32) / 255;
+                px[k] = (c + ((a - c) * light - c * shade + reflected * reflect) / 256).clamp(0, a) as u8;
+            }
+        }
+    }
+
+    let mid = rows / 2;
+    let scene = &pm.data()[mid * w * 4..(mid + 1) * w * 4];
+    let inv = 1. / w as f32;
+    let columns: Vec<_> = scene.chunks_exact(4).enumerate().map(|(i, px)| {
+        let u = (i as f32 + 0.5) * inv;
+        let luma = (px[0] as f32 + 2. * px[1] as f32 + px[2] as f32) / 1020.;
+        let key = (1. - ((u - 0.16) * 3.8).powi(2)).max(0.).powi(2);
+        let fill = (1. - ((u - 0.81) * 4.5).powi(2)).max(0.).powi(2);
+        Column {
+            key, fill,
+            sky: 6. + 42. * key + 13. * fill,
+            ridge: 1. + 3. * key,
+            floor: 3. + 7. * fill,
+            focus: 15. + 25. * fill + 16. * key,
+            caustic: 3. + 46. * fill + 19. * key,
+            env: [px[0], px[1], px[2], px[3]],
+            light: 1.06 - 0.64 * luma,
+            shade: 0.42 + 1.32 * luma,
+        }
+    }).collect();
+    let height = h.max(1.);
+    let offset = (height.min(w as f32) * 0.32).round();
+    for (j, row) in pm.data_mut().chunks_exact_mut(w * 4).enumerate() {
+        if j == mid { continue; }
+        let v = ((j as f32 + 0.5 - top) / height).clamp(0., 1.);
+        if v < 0.24 {
+            let sky = 1. - v / 0.24;
+            let reach = (offset * sky).round() as usize;
+            let reflect = (sky * 54.).round() as i32;
+            for (i, (px, col)) in row.chunks_exact_mut(4).zip(&columns).enumerate() {
+                if px[3] == 0 { continue; }
+                let ridge = (1. - ((v - 0.126 - 0.032 * col.key + 0.016 * col.fill) * 8.).powi(2)).max(0.).powi(2);
+                let spec = sky * col.sky + ridge * col.ridge;
+                blend(px, &columns[i.saturating_sub(reach)], spec, sky * 8. + ridge * 5., reflect);
+            }
+        } else if v > 0.76 {
+            let floor = ((v - 0.76) / 0.24).powi(2);
+            let reach = (offset * floor).round() as usize;
+            for (i, (px, col)) in row.chunks_exact_mut(4).zip(&columns).enumerate() {
+                if px[3] == 0 { continue; }
+                let focus = (1. - ((v - 0.957 + 0.009 * col.fill) * 28.).powi(2)).max(0.);
+                let caustic = (1. - ((v - 0.929 - 0.022 * col.fill + 0.018 * col.key) * 43.).powi(2)).max(0.).powi(2);
+                let spec = floor * col.floor + focus * col.focus + caustic * col.caustic;
+                let reflect = intensity(floor * 54. + focus * 59.);
+                blend(px, &columns[(i + reach).min(w - 1)], spec, floor * 39. * (1. - 0.85 * focus), reflect);
+            }
+        }
+    }
+}
+
+#[test]
+fn dock_reflections_match_direct_calculation_on_opaque_and_translucent_glass() {
+    // 用原始逐像素公式独立校验上下两条亮带、透明边缘和亚像素偏移，不依赖真实桌面。
+    for (w, rows, top, h) in [(67usize, 43usize, 0.25_f32, 42.5_f32), (38, 101, -0.5, 102.)] {
+        let mut src = Pixmap::new(w as u32, rows as u32).unwrap();
+        for (i, px) in src.data_mut().chunks_exact_mut(4).enumerate() {
+            let alpha = [255, 255, 255, 132, 0, 253, 255, 77][i % 8];
+            px.copy_from_slice(&[(i as u8).min(alpha), (i as u8).wrapping_mul(11).min(alpha), alpha / 2, alpha]);
+        }
+        let mut actual = src.clone();
+        finish_dock(&mut actual, top, h);
+        let inv = 1. / w as f32;
+        let offset = (h.min(w as f32) * 0.32).round();
+        for (index, px) in src.data().chunks_exact(4).enumerate() {
+            let (i, j) = (index % w, index / w);
+            let mut expected = [px[0], px[1], px[2], px[3]];
+            let a = px[3] as i32;
+            let v = ((j as f32 + 0.5 - top) / h).clamp(0., 1.);
+            if j != rows / 2 && !(0.24..=0.76).contains(&v) && a != 0 {
+                let u = (i as f32 + 0.5) * inv;
+                let key = (1. - ((u - 0.16) * 3.8).powi(2)).max(0.).powi(2);
+                let fill = (1. - ((u - 0.81) * 4.5).powi(2)).max(0.).powi(2);
+                let sky = (1. - v / 0.24).max(0.);
+                let floor = ((v - 0.76) / 0.24).max(0.).powi(2);
+                let reach = (offset * (sky + floor)).round() as usize;
+                let near = if v < 0.5 { i.saturating_sub(reach) } else { (i + reach).min(w - 1) };
+                let env = &src.data()[(rows / 2 * w + near) * 4..][..4];
+                let luma = (env[0] as f32 + 2. * env[1] as f32 + env[2] as f32) / 1020.;
+                let focus = (1. - ((v - 0.957 + 0.009 * fill) * 28.).powi(2)).max(0.);
+                let ridge = (1. - ((v - 0.126 - 0.032 * key + 0.016 * fill) * 8.).powi(2)).max(0.).powi(2);
+                let caustic = (1. - ((v - 0.929 - 0.022 * fill + 0.018 * key) * 43.).powi(2)).max(0.).powi(2);
+                let spec = sky * (6. + 42. * key + 13. * fill) + floor * (3. + 7. * fill)
+                    + focus * (15. + 25. * fill + 16. * key) + ridge * (1. + 3. * key)
+                    + caustic * (3. + 46. * fill + 19. * key);
+                let light = (spec * (1.06 - 0.64 * luma)).round() as i32;
+                let shade = ((floor * 39. * (1. - 0.85 * focus) + sky * 8. + ridge * 5.) * (0.42 + 1.32 * luma)).round() as i32;
+                let reflect = ((sky + floor) * 54. + focus * 59.).round() as i32;
+                for k in 0..3 {
+                    let c = px[k] as i32;
+                    let reflected = (env[k] as i32 * a - c * env[3] as i32) / 255;
+                    expected[k] = (c + ((a - c) * light - c * shade + reflected * reflect) / 256).clamp(0, a) as u8;
+                }
+            }
+            assert_eq!(&actual.data()[index * 4..][..4], &expected, "pixel {i},{j}");
         }
     }
 }
@@ -2141,28 +2523,30 @@ fn lens(
     let (ix0, ix1) = (((x + inner) - x0 as f32).ceil().max(0.0) as i32, ((x + w - inner) - x0 as f32).floor().min(pw as f32) as i32);
     let (iy0, iy1) = ((y + band - y0 as f32).ceil() as i32, (y + h - band - y0 as f32).floor() as i32);
     let (offx, offy) = ((origin.0 - src_at.0).round() as i32 + x0, (origin.1 - src_at.1).round() as i32 + y0);
+    // 整行处理的中段无需再次检查。圆角之间两侧的法线和光照逐列相同，按列计算一次。
+    // 半径小于折射带或带宽不足半像素时仍逐点计算，以保留交界处的覆盖率。
+    let middle = (ix1 - ix0).max(0);
+    let first = ((cy - hy - y0 as f32).ceil() as i32).max(0);
+    let last = ((cy + hy - y0 as f32).floor() as i32).min(ph);
+    let straight = first..last;
+    let use_columns = r >= band && band >= 0.5 && straight.len() > 1;
     for j in 0..ph {
         let copy_row = j >= iy0 && j < iy1 && ix1 > ix0;
         if copy_row {
-            let (sy, sx0) = (offy + j, offx + ix0);
-            if sy >= 0 && sy < sh && sx0 >= 0 && sx0 + (ix1 - ix0) <= sw {
-                let s = ((sy * sw + sx0) * 4) as usize;
-                let d = ((j * pw + ix0) * 4) as usize;
-                let n = ((ix1 - ix0) * 4) as usize;
-                od[d..d + n].copy_from_slice(&sd[s..s + n]);
-            } else {
-                for i in ix0..ix1 {
-                    let p = px_at(offx + i, sy);
-                    let d = ((j * pw + i) * 4) as usize;
-                    for k in 0..4 {
-                        od[d + k] = p[k] as u8;
-                    }
-                }
-            }
+            // 向外超出源图时只延展首末像素，中间始终可以整段复制。
+            let sy = (offy + j).clamp(0, sh - 1);
+            let source = &sd[(sy * sw) as usize * 4..(sy * sw + sw) as usize * 4];
+            let output = &mut od[(j * pw + ix0) as usize * 4..(j * pw + ix1) as usize * 4];
+            let left = (offx + ix0).saturating_neg().clamp(0, middle) as usize * 4;
+            let from = (offx + ix0).clamp(0, sw) as usize * 4;
+            let to = (offx + ix1).clamp(0, sw) as usize * 4;
+            let end = left + to - from;
+            for pixel in output[..left].chunks_exact_mut(4) {pixel.copy_from_slice(&source[..4]);}
+            output[left..end].copy_from_slice(&source[from..to]);
+            for pixel in output[end..].chunks_exact_mut(4) {pixel.copy_from_slice(&source[source.len()-4..]);}
         }
         // straight top and bottom edges: the lens only moves rows, the same for the whole span, so blend two source rows
-        let band_row = !copy_row && ix1 > ix0 && (j < iy0 || j >= iy1);
-        if band_row {
+        if !copy_row && ix1 > ix0 {
             let py = y0 as f32 + j as f32 + 0.5;
             let top = py - y < y + h - py;
             let depth = if top { py - y } else { y + h - py };
@@ -2183,22 +2567,43 @@ fn lens(
                 let lit = (0.35 + 0.65 * (-ny * 0.85).max(0.0)).min(1.0);
                 let (gain, spec) = rim_light(depth, band, lit); let spec=spec*shine;
 
-                for i in ix0..ix1 {
-                    let sx = (offx + i).clamp(0, sw - 1) as usize * 4;
-                    let o = ((j * pw + i) * 4) as usize;
-                    for k in 0..3 {
-                        let (r0,r1,weight)=rows[k];
-                        let (a, b) = (sd[r0 + sx + k] as f32, sd[r1 + sx + k] as f32);
-                        od[o + k] = bevel(a + (b - a) * weight, gain, spec, cov);
+                // 同一个通道在整行使用同一对源行，连续区间无需逐像素处理越界。
+                let start = (j * pw + ix0) as usize * 4;
+                let end = (j * pw + ix1) as usize * 4;
+                let dst = &mut od[start..end];
+                let alpha = (255.0 * cov) as u8;
+                if offx + ix0 >= 0 && offx + ix1 <= sw {
+                    let x = (offx + ix0) as usize * 4;
+                    let count = dst.len();
+                    for (k, (a, b, weight)) in rows.into_iter().enumerate() {
+                        let top = sd[a+x..a+x+count].chunks_exact(4);
+                        let bottom = sd[b+x..b+x+count].chunks_exact(4);
+                        for ((out, p), q) in dst.chunks_exact_mut(4).zip(top).zip(bottom) {
+                            let v = p[k] as f32;
+                            out[k] = bevel(v + (q[k] as f32 - v) * weight, gain, spec, cov);
+                            if k == 0 { out[3] = alpha; }
+                        }
                     }
-                    od[o + 3] = (255.0 * cov) as u8;
+                } else {
+                    for (pixel, i) in dst.chunks_exact_mut(4).zip(ix0..ix1) {
+                        let sx = (offx + i).clamp(0, sw - 1) as usize * 4;
+                        for k in 0..3 {
+                            let (r0,r1,weight)=rows[k];
+                            let (a,b)=(sd[r0+sx+k] as f32,sd[r1+sx+k] as f32);
+                            pixel[k] = bevel(a + (b-a)*weight, gain, spec, cov);
+                        }
+                        pixel[3] = alpha;
+                    }
                 }
             }
         }
-        for i in 0..pw {
-            if (copy_row || band_row) && i >= ix0 && i < ix1 {
-                continue;
-            }
+        if use_columns && straight.contains(&j) && j != first {
+            continue;
+        }
+        let column_run = use_columns && j == first;
+        // 中段已整行处理，只走两侧圆角；没有中段时仍覆盖完整一行。
+        for column in 0..pw - middle {
+            let i = if column < ix0 { column } else { column + middle };
             let (px, py) = (x0 as f32 + i as f32 + 0.5, y0 as f32 + j as f32 + 0.5);
             // signed distance to the rounded rect, and the outward normal
             let (dx, dy) = (px - cx, py - cy);
@@ -2220,9 +2625,49 @@ fn lens(
             let (fx, fy) = (scx.floor(), scy.floor());
             let (tx, ty) = (scx - fx, scy - fy);
             let (ix, iy) = (fx as i32, fy as i32);
+            // 圆角包围盒内完全进入平面、且采样点对齐像素时，光照恒为单位增益。原侧边逻辑保持不透明。
+            if !column_run && depth >= band && depth >= 0.5 && tx == 0. && ty == 0. {
+                let input = ((iy.clamp(0, sh - 1) * sw + ix.clamp(0, sw - 1)) * 4) as usize;
+                let output = ((j * pw + i) * 4) as usize;
+                od[output..output+3].copy_from_slice(&sd[input..input+3]);
+                od[output+3] = 255;
+                continue;
+            }
+            // specular rim: light from above, a little from the left
+            let key=(-ny*0.85-nx*0.15).max(0.);
+            let glint=(2.*nx*ny).max(0.).powi(4);
+            let lit=(0.35+0.65*key+0.57*glint).min(1.);
+            let (gain, spec) = rim_light(depth, band, lit); let spec=spec*shine;
+            let cov = (0.5 - d).clamp(0.0, 1.0); // anti-aliased edge
+            let split = dispersion(e,band)*bend;
+            // 整段竖直边共用每个通道的横向采样位置。纵向仍由实际目标行计算，保持分数坐标不变。
+            if column_run {
+                let taps = [-split, 0., split].map(|offset| {
+                    let t = tx + nx * offset;
+                    let x = ix + t.floor() as i32;
+                    (x.clamp(0, sw-1) as usize * 4, (x+1).clamp(0, sw-1) as usize * 4, t - t.floor())
+                });
+                for row in straight.clone() {
+                    let sy = origin.1 + (y0 as f32 + row as f32 + 0.5) - src_at.1 - 0.5;
+                    let y = sy.floor() as i32;
+                    let ty = sy - sy.floor();
+                    let out = ((row * pw + i) * 4) as usize;
+                    for k in 0..3 {
+                        let (a, b, t) = taps[k];
+                        let sample = |row: i32| {
+                            let offset = (row.clamp(0, sh-1) * sw) as usize * 4 + k;
+                            let left = sd[offset+a] as f32;
+                            left + (sd[offset+b] as f32 - left) * t
+                        };
+                        let value = if ty == 0. { sample(y) } else { sample(y)*(1.-ty) + sample(y+1)*ty };
+                        od[out+k] = bevel(value, gain, spec, cov);
+                    }
+                    od[out+3] = (255.*cov) as u8;
+                }
+                continue;
+            }
             let (a, b, c, dd) = (px_at(ix, iy), px_at(ix + 1, iy), px_at(ix, iy + 1), px_at(ix + 1, iy + 1));
             let mut col = [0f32; 4];
-            let split = dispersion(e,band)*bend;
             for k in 0..3 {
                 let delta = (k as f32-1.)*split;
                 let (tx,ty)=(tx+nx*delta,ty+ny*delta);
@@ -2235,12 +2680,6 @@ fn lens(
                 };
                 col[k] = (a+(b-a)*tx)*(1.-ty)+(c+(d-c)*tx)*ty;
             }
-            // specular rim: light from above, a little from the left
-            let key=(-ny*0.85-nx*0.15).max(0.);
-            let glint=(2.*nx*ny).max(0.).powi(4);
-            let lit=(0.35+0.65*key+0.57*glint).min(1.);
-            let (gain, spec) = rim_light(depth, band, lit); let spec=spec*shine;
-            let cov = (0.5 - d).clamp(0.0, 1.0); // anti-aliased edge
             let o = ((j * pw + i) * 4) as usize;
             for k in 0..3 {
                 od[o + k] = bevel(col[k], gain, spec, cov);
@@ -2271,6 +2710,7 @@ thread_local! {
 /// threads; live glass capture used to share this one, until a capture stuck holding its lock froze the dock
 /// (4 Dec 2026), so capture has its own (backdrop::capture_device). Recreated after a device loss.
 pub fn release_idle_caches() {
+    glass_light::clear_cache();
     RR_SHADOW.with(|slot| { slot.borrow_mut().take(); });
     RENDERED.with(|slot| {
         let mut images = slot.borrow_mut();

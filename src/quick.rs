@@ -1,17 +1,17 @@
-//! Optional radial app picker. Only the overlay owns a timer, only during a gesture/fade.
+//! 快捷轮盘只在手势期间检测输入。绘制跟随所在屏幕的时钟，松键和取消无需等待绘制。
 use super::{best_pinned_match, groups, Dock, Item};
 use crate::{gfx, shell, stage};
 use serde_json::{json, Value};
 use std::{
     cell::{Cell, RefCell},
     f32::consts::{FRAC_PI_4, TAU},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tiny_skia::{FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, Transform};
 use windows::core::{w, PCWSTR};
 use windows::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
-    Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST},
+    Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST},
     System::LibraryLoader::GetModuleHandleW,
     UI::{
         HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
@@ -27,6 +27,9 @@ const HOT: i32 = 742;
 const SCROLL: u32 = BEGIN + 3;
 const TAP: u32 = BEGIN + 4;
 const RAW_END: u32 = BEGIN + 5;
+const INPUT_POLL_MS: u32 = 15;
+const OPEN_DURATION: Duration = Duration::from_millis(105);
+const FADE_DURATION: Duration = Duration::from_millis(65);
 use std::sync::atomic::{AtomicIsize, Ordering};
 static SCROLL_OWNER: AtomicIsize = AtomicIsize::new(0);
 static HELD: AtomicIsize = AtomicIsize::new(0);
@@ -493,6 +496,20 @@ pub fn event(h: HWND, m: u32, w: usize) {
         }
     });
 }
+
+/// 静止时只有原来的输入检查继续运行，指针变化会重新请求绘制。
+pub(crate) fn animating() -> bool {
+    STATE.with(|s| s.borrow().as_ref().and_then(|w| w.gesture.as_ref()).is_some_and(Gesture::animating))
+}
+
+pub(crate) fn frame(frames: &mut crate::frame_pacing::Frames) {
+    STATE.with(|s| {
+        if let Some(wheel) = s.borrow_mut().as_mut() {
+            wheel.frame(frames);
+        }
+    });
+}
+
 fn install(d: &mut Dock, p: &Prefs) -> bool {
     let mut pins = Vec::new();
     let mut indices = [None; 8];
@@ -721,10 +738,31 @@ struct Browse {
     attempted: bool,
     moved: bool,
     light: (f32, f32),
+    aim: (f32, f32),
+    dirty: bool,
+    last_input: Option<Instant>,
+    screen: HMONITOR,
     shown: bool,
     scroll_hook: Option<HHOOK>,
     opened: f32,
     checked: Option<Instant>,
+}
+
+impl Browse {
+    /// 卡死保护只检查相邻输入采样。即使用户把绘制降到每秒一帧也不能误取消长按。
+    fn stalled(&mut self, now: Instant) -> bool {
+        self.last_input.replace(now).is_some_and(|last| now.saturating_duration_since(last) > Duration::from_millis(800))
+    }
+
+    fn advance_light(&mut self, dt: f32, motion: bool) {
+        let (x,y) = (self.aim.0 - self.light.0, self.aim.1 - self.light.1);
+        let decay = (-dt * 32.).exp();
+        self.light = if !motion || x.hypot(y) * decay <= 0.009 {
+            self.aim
+        } else {
+            (self.aim.0 - x * decay, self.aim.1 - y * decay)
+        };
+    }
 }
 struct Preview(isize);
 impl Drop for Preview {
@@ -985,6 +1023,8 @@ impl Wheel {
             browse: Browse {
                 windows,
                 scroll_hook,
+                last_input: Some(now),
+                screen: unsafe { MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST) },
                 ..Default::default()
             },
             surface,
@@ -993,12 +1033,41 @@ impl Wheel {
             targets,
             hook,
         };
-        if unsafe { SetTimer(self.h, 1, 15, None) } == 0 {
+        if unsafe { SetTimer(self.h, 1, INPUT_POLL_MS, None) } == 0 {
             g.disarm();
             return None;
         }
         Some(g)
     }
+
+    fn frame(&mut self, frames: &mut crate::frame_pacing::Frames) {
+        let Some(g) = self.gesture.as_mut().filter(|g| g.animating()) else {return};
+        let first = !g.browse.shown;
+        // 首次提交之前 HWND 可能仍位于上一次呼出轮盘的屏幕，使用本次手势中心确定刷新率。
+        let screen = g.browse.screen;
+        if !frames.due_on(self.h, screen) && !first {return;}
+        let now = Instant::now();
+        let motion = gfx_motion();
+        if g.fade.is_some_and(|end| !motion || now.saturating_duration_since(end) >= FADE_DURATION) {
+            self.hide();
+            return;
+        }
+        if first {
+            g.browse.shown = true;
+            g.start = now;
+            // 下一帧已超过整个开场时长时，首帧直接显示可操作的完整轮盘。
+            if crate::frame_pacing::screen_interval(screen) >= OPEN_DURATION {
+                g.browse.opened = 1.;
+            }
+        }
+        g.browse.dirty = false;
+        g.browse.advance_light(now.saturating_duration_since(g.last).as_secs_f32(), motion);
+        g.paint(&self.pins, &self.indices, self.h, now);
+        if first {
+            unsafe { let _ = ShowWindow(self.h, SW_SHOWNOACTIVATE); }
+        }
+    }
+
     fn event(&mut self, msg: u32, wp: usize) {
         let key = binding(self.trigger).1;
         if msg == BEGIN || (msg == WM_HOTKEY && wp == HOT as usize) {
@@ -1019,11 +1088,7 @@ impl Wheel {
             let fg = unsafe { GetForegroundWindow() };
             self.gesture = self.begin(p, fg);
             if let Some(g) = self.gesture.as_mut().filter(|_| msg != BEGIN) {
-                g.browse.shown = true;
-                g.paint(&self.pins, &self.indices, self.h, Instant::now());
-                unsafe {
-                    let _ = ShowWindow(self.h, SW_SHOWNOACTIVATE);
-                }
+                g.browse.dirty = true;
             }
             return;
         }
@@ -1035,10 +1100,8 @@ impl Wheel {
         }
         let now = Instant::now();
         if let Some(end) = g.fade {
-            if end.elapsed().as_millis() >= 65 || !gfx_motion() {
+            if now.saturating_duration_since(end) >= FADE_DURATION || !gfx_motion() {
                 self.hide();
-            } else {
-                g.paint(&self.pins, &self.indices, self.h, now);
             }
             return;
         }
@@ -1054,7 +1117,7 @@ impl Wheel {
             || stage::enabled()
             || g.source != unsafe { GetForegroundWindow() }
             || g.start.elapsed().as_secs() >= 15
-            || now.duration_since(g.last).as_millis() > 800
+            || g.browse.stalled(now)
             || down(VK_ESCAPE.0 as u32)
             || down(VK_LBUTTON.0 as u32)
             || down(VK_RBUTTON.0 as u32)
@@ -1199,7 +1262,7 @@ impl Wheel {
                     }
                 }
             }
-            if !shown {
+            if !shown || !gfx_motion() {
                 self.hide();
             }
             return;
@@ -1225,35 +1288,11 @@ impl Wheel {
         } else {
             (0., 0.)
         };
-        let a = if gfx_motion() {
-            1. - (-g.last.elapsed().as_secs_f32() * 32.).exp()
-        } else {
-            1.
-        };
-        if (aim.0 - b.light.0).hypot(aim.1 - b.light.1) > 0.009 {
-            b.light.0 += (aim.0 - b.light.0) * a;
-            b.light.1 += (aim.1 - b.light.1) * a;
-            dirty = true;
+        if (aim.0 - b.aim.0).hypot(aim.1 - b.aim.1) > 0.009 {
+            b.aim = aim;
         }
-        if first {
-            b.shown = true;
-            g.start = now;
-        }
-        if dirty
-            || old != g.selected
-            || g.start.elapsed().as_millis() < 150
-            || g.weights
-                .iter()
-                .enumerate()
-                .any(|(i, &w)| (w - if Some(i) == g.selected { 1. } else { 0. }).abs() > 0.005)
-        {
-            g.paint(&self.pins, &self.indices, self.h, now);
-            if first {
-                unsafe {
-                    let _ = ShowWindow(self.h, SW_SHOWNOACTIVATE);
-                }
-            }
-        } else {
+        b.dirty |= dirty || old != g.selected;
+        if !g.animating() {
             g.last = now;
         }
     }
@@ -1267,6 +1306,12 @@ fn gfx_motion() -> bool {
     crate::flyout::motion()
 }
 impl Gesture {
+    fn animating(&self) -> bool {
+        let b = &self.browse;
+        b.dirty || (b.shown && (self.fade.is_some() || b.opened < 1. || b.light != b.aim
+            || self.weights.iter().enumerate().any(|(i, &w)| w != if Some(i) == self.selected {1.} else {0.})))
+    }
+
     fn disarm(&mut self) {
         if self.hook.0.is_null() {
             return;
@@ -1384,9 +1429,11 @@ impl Gesture {
         let t = if !gfx_motion() {
             1.
         } else if let Some(end) = self.fade {
-            self.browse.opened * (1. - now.duration_since(end).as_secs_f32() / 0.065).clamp(0., 1.)
+            self.browse.opened * (1. - now.duration_since(end).as_secs_f32() / FADE_DURATION.as_secs_f32()).clamp(0., 1.)
+        } else if self.browse.opened == 1. {
+            1.
         } else {
-            1. - (1. - now.duration_since(self.start).as_secs_f32() / 0.105)
+            1. - (1. - now.duration_since(self.start).as_secs_f32() / OPEN_DURATION.as_secs_f32())
                 .clamp(0., 1.)
                 .powi(3)
         };
@@ -1448,7 +1495,9 @@ impl Gesture {
             1.
         };
         for (i, k) in self.weights.iter_mut().enumerate() {
-            *k += ((if self.selected == Some(i) { 1. } else { 0. }) - *k) * amt;
+            let target = if self.selected == Some(i) { 1. } else { 0. };
+            *k += (target - *k) * amt;
+            if (target - *k).abs() <= 0.005 { *k = target; }
         }
         for (i, slot) in slots.iter().enumerate() {
             let selected = self.selected == Some(i);
@@ -1577,6 +1626,41 @@ impl Gesture {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn input_stall_detection_is_independent_of_animation_cadence() {
+        let mut browse = Browse::default();
+        let start = Instant::now();
+        for poll in 0..=100 {
+            let now = start + Duration::from_millis(poll * u64::from(INPUT_POLL_MS));
+            assert!(!browse.stalled(now));
+        }
+        assert!(browse.stalled(start + Duration::from_secs(3)));
+    }
+
+    #[test]
+    fn directional_light_tracks_time_and_rests_after_reversing() {
+        let mut reference = None;
+        for hz in [1, 10, 15, 60, 120, 240] {
+            let mut browse = Browse { aim: (1., 0.), ..Default::default() };
+            let dt = 1. / hz as f32;
+            if hz % 10 == 0 {
+                for _ in 0..hz/10 {
+                    browse.advance_light(dt, true);
+                }
+                let first = *reference.get_or_insert(browse.light.0);
+                assert!((first - browse.light.0).abs() < 0.0001);
+            }
+            browse.aim = (-1., 0.);
+            for _ in 0..hz {
+                browse.advance_light(dt, true);
+            }
+            assert_eq!(browse.light, browse.aim);
+            browse.aim = (0., 1.);
+            browse.advance_light(0., false);
+            assert_eq!(browse.light, browse.aim);
+        }
+    }
     #[test]
     fn wheel_action_labels() {
         assert_eq!(action_label(0, 0, false), tr("Launch app", "启动应用"));

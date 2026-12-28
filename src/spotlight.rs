@@ -12,13 +12,14 @@ use tiny_skia::Pixmap;
 
 use crate::flyout::{white, Cmd, Content, Ui, ACCENT, MARGIN};
 use crate::i18n::t;
-use crate::launchpad::{ease_out, notify, rank, refresh, App, BLINK_MS, CATALOG, NOTIFY, RESULTS_IN_MS};
+use crate::launchpad::{ease_out, notify, rank, refresh, App, Approach, BLINK_MS, CATALOG, NOTIFY, RESULTS_IN, RESULTS_IN_MS};
 
 const W: f32 = 660.0;
 const PAD: (f32, f32) = (16.0, 0.0);
 /// the capsule: its height is twice the glass corner radius, so the ends are round
 const BAR: f32 = 52.0;
 const ROW: f32 = 40.0;
+const HEIGHT: Approach = Approach { rate: 18., tolerance: 0.25 };
 /// result rows above the web row
 const MAX_ROWS: usize = 8;
 const LIST_TOP: f32 = BAR + 7.0;
@@ -447,9 +448,14 @@ impl Spotlight {
     }
 
     fn pick_up(&mut self) {
+        let previous = self.want_h();
         self.apps = CATALOG.lock().map(|c| c.clone()).unwrap_or_default();
         self.recent = RECENT.lock().map(|r| r.clone()).unwrap_or_default();
         self.filter();
+        if self.want_h() != previous {
+            self.last_tick = Some(Instant::now());
+            if !self.motion { self.h = self.want_h(); }
+        }
     }
 
     fn filter(&mut self) {
@@ -552,11 +558,19 @@ impl Spotlight {
         self.sel = 0;
         self.blink = Instant::now();
         self.filter();
+        self.last_tick = Some(Instant::now());
         if self.motion {
-            self.changed = Some(Instant::now());
+            self.changed = self.last_tick;
         } else {
             self.h = self.want_h();
         }
+    }
+
+    /// 按结果真正变化的时间推进。动态高度和淡入各自保留终点，低帧率下不会互相延误。
+    fn animate_at(&mut self, now: Instant) {
+        let previous = self.last_tick.replace(now).unwrap_or(now);
+        self.h = HEIGHT.at(self.h, self.want_h(), now.saturating_duration_since(previous), self.motion);
+        if self.changed.is_some_and(|start| now >= start + RESULTS_IN) { self.changed = None; }
     }
 
     fn open(&self, row: usize) -> Cmd {
@@ -699,23 +713,20 @@ impl Content for Spotlight {
     }
 
     fn animating(&self) -> bool {
-        (self.h - self.want_h()).abs() > 0.25 || self.changed.is_some()
+        (self.h - self.want_h()).abs() > HEIGHT.tolerance || self.changed.is_some()
+    }
+
+    fn animation_deadline(&self) -> Option<Instant> {
+        let height = HEIGHT.deadline(self.last_tick, self.h, self.want_h());
+        [height, self.changed.map(|start| start + RESULTS_IN)].into_iter().flatten().min()
     }
 
     fn period_ms(&self) -> u32 {
         BLINK_MS as u32 / 2
     }
 
-    fn tick(&mut self) {
-        let now = Instant::now();
-        let dt = self.last_tick.map_or(0.016, |t| (now - t).as_secs_f32()).min(0.05);
-        self.last_tick = Some(now);
-        let goal = self.want_h();
-        // a quick spring-like ease, the way the capsule opens into the list on macOS
-        self.h = if !self.motion || (self.h - goal).abs() <= 0.25 { goal } else { goal + (self.h - goal) * (-dt * 18.0).exp() };
-        if self.changed.is_some_and(|c| c.elapsed().as_secs_f32() * 1000.0 > RESULTS_IN_MS) {
-            self.changed = None;
-        }
+    fn animation_frame(&mut self) {
+        self.animate_at(Instant::now());
     }
 
     fn opened(&mut self, hwnd: isize) {
@@ -805,6 +816,25 @@ impl Content for Spotlight {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn height_settles_even_when_the_fade_finishes_first() {
+        let mut search = Spotlight::empty(Vec::new(), true);
+        let start = Instant::now();
+        search.hits.push(Hit::Web);
+        search.last_tick = Some(start);
+        search.changed = Some(start);
+        let fade = search.animation_deadline().unwrap();
+        assert_eq!(fade, start + RESULTS_IN);
+        search.animate_at(fade);
+        assert!(search.changed.is_none());
+        assert!(search.h > BAR && search.h < search.want_h());
+        let end = search.animation_deadline().unwrap();
+        assert!(end > fade && end < start + std::time::Duration::from_secs(1));
+        search.animate_at(end);
+        assert_eq!(search.h, search.want_h());
+        assert!(!search.animating() && search.animation_deadline().is_none());
+    }
+
     use super::*;
 
     fn spot(names: &[&str]) -> Spotlight {

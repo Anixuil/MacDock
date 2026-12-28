@@ -36,6 +36,7 @@ const MARGIN: f32 = 22.0; // shadow room
 const TIMER_TICK: usize = 1;
 const TIMER_LAYOUT: usize = 3;
 const TIMER_SKY: usize = 4;
+const CARD_FADE: std::time::Duration = std::time::Duration::from_millis(210);
 
 // A work-area broadcast can arrive even when every monitor is unchanged.
 // Rebuilding all refractive layers on the UI thread costs several frames.
@@ -62,9 +63,18 @@ fn layout_changed() -> bool {
     let current = geometry();
     LAST_GEOMETRY.with(|prev| *prev.borrow() != current)
 }
-const TIMER_TRANSITION: usize = 5;
 pub fn check_weather_animation() {
     each(|w| w.check_sky());
+}
+
+/// 手动上限改变后重设已有的天气帧计时器，不重载天气数据或重建底图。
+pub fn refresh_animation_rate() {
+    each(|w| {
+        if w.paused { return; }
+        if let Some((_, pic, _, visible)) = &w.sky {
+            unsafe { SetTimer(w.hwnd, TIMER_SKY, sky_period(*pic, *visible), None); }
+        }
+    });
 }
 
 // One short burst per wallpaper change. Explorer may still be crossfading
@@ -131,6 +141,28 @@ fn with<R>(h: HWND, f: impl FnOnce(&mut Widgets) -> R) -> Option<R> {
 fn each(f: impl FnMut(&mut Widgets)) {
     STATE.with(|st| {
         if let Ok(mut list) = st.try_borrow_mut() { list.iter_mut().for_each(f); }
+    });
+}
+
+/// 只让正在移动的光效和叠放切换参与主动画循环。静止卡片仍由内容、天气消息独立唤醒。
+pub fn animating() -> bool {
+    STARTED.with(|started| started.get()) && STATE.with(|state| {
+        state.try_borrow().is_ok_and(|cards| cards.iter().any(Widgets::needs_frame))
+    })
+}
+
+/// 每个小组件在自己的屏幕上计时，绘制帧不读取设备、网络或文件。
+pub fn anim_tick(frames: &mut crate::frame_pacing::Frames) {
+    if !STARTED.with(|started| started.get()) { return; }
+    each(|card| {
+        if !card.needs_frame() { return; }
+        let Some(end) = card.animation_deadline() else { return; };
+        if !frames.due_by(card.hwnd, end) { return; }
+        if card.blend.is_some() {
+            card.transition(false);
+        } else {
+            card.light_tick();
+        }
     });
 }
 
@@ -395,7 +427,6 @@ pub fn preview(kind: &str) -> Option<Pixmap> {
     w.draw_all(&data)
 }
 
-const TIMER_LIGHT: usize = 6;
 const WM_LEAVE_CARD: u32 = 0x02A3;
 
 // Rounded dielectric edge. The slope falls smoothly to zero at the
@@ -444,20 +475,36 @@ struct Light {
 }
 
 impl Light {
+    const RATE: f32 = 31.;
+    const POWER_EPS: f32 = 0.008;
+    const POINT_EPS: f32 = 0.35;
+
     fn new(point:(f32,f32)) -> Self {
         Self { point, target:point, power:0., leaving:false, ticking:false,
             last:std::time::Instant::now(), foreground:None }
     }
 
+    /// 亮度和坐标以相同速度衰减。取两者较慢的结束时间，保证终态仍能及时显示。
+    fn deadline(&self) -> std::time::Instant {
+        let goal = if self.leaving { 0. } else { 1. };
+        let mut factor = (self.power - goal).abs() / Self::POWER_EPS;
+        if !self.leaving {
+            let distance = (self.target.0 - self.point.0).abs() + (self.target.1 - self.point.1).abs();
+            factor = factor.max(distance / Self::POINT_EPS);
+        }
+        self.last + std::time::Duration::from_secs_f32(factor.max(1.).ln() / Self::RATE)
+            + std::time::Duration::from_millis(1)
+    }
+
     // Integrate in wall time. Reversals start at the current highlight.
     fn advance(&mut self, dt:f32) -> bool {
-        let k = 1.-(-dt*31.).exp();
+        let k = 1.-(-dt*Self::RATE).exp();
         let goal=if self.leaving {0.} else {1.};
         self.power+=(goal-self.power)*k;
         self.point.0+=(self.target.0-self.point.0)*k;
         self.point.1+=(self.target.1-self.point.1)*k;
-        if (self.power-goal).abs()<0.008 && (self.leaving ||
-            (self.target.0-self.point.0).abs()+(self.target.1-self.point.1).abs()<0.35) {
+        if (self.power-goal).abs()<Self::POWER_EPS && (self.leaving ||
+            (self.target.0-self.point.0).abs()+(self.target.1-self.point.1).abs()<Self::POINT_EPS) {
             self.point=self.target;
             self.power=goal;
             return false;
@@ -551,7 +598,13 @@ fn rain_strength(code:u32,mm:f64)->f32 {
 }
 
 fn sky_period(pic:u8,visible:bool)->u32 {
-    if !visible {300} else {match pic {4|5|6=>22,_=>160}}
+    let ms = if !visible {300} else {match pic {4|5|6=>22,_=>160}};
+    crate::frame_pacing::decoration_period(ms)
+}
+
+/// 合并装饰帧时只等待第二次常规唤醒。允许系统计时器有小幅抖动。
+fn weather_frame_due(pic: u8, visible: bool, reduced: bool, elapsed: std::time::Duration) -> bool {
+    !reduced || !visible || elapsed.as_millis() + 2 >= u128::from(sky_period(pic, true)) * 2
 }
 
 // All coordinates in this pass are local to the card, in DIPs.
@@ -905,9 +958,17 @@ impl Widgets {
         self.cpu_prev = None;
     }
 
+    fn needs_frame(&self) -> bool {
+        !self.paused && (self.blend.is_some() || self.light.as_ref().is_some_and(|light| light.ticking))
+    }
+
+    fn animation_deadline(&self) -> Option<std::time::Instant> {
+        self.blend.as_ref().map(|(at, _, _)| *at + CARD_FADE)
+            .or_else(|| self.light.as_ref().filter(|light| light.ticking).map(Light::deadline))
+    }
+
     fn stop_light(&mut self) {
         if self.light.take().is_none() { return; }
-        unsafe { let _=KillTimer(self.hwnd,TIMER_LIGHT); }
         if self.sky.is_none() && self.deck.len()<2 { self.surface=None; }
     }
 
@@ -937,8 +998,7 @@ impl Widgets {
         light.leaving=point.is_none();
         if !light.ticking {
             light.last=std::time::Instant::now();
-            light.ticking=unsafe {SetTimer(self.hwnd,TIMER_LIGHT,16,None)!=0};
-            if !light.ticking {self.finish_light();}
+            light.ticking=true;
         }
     }
 
@@ -966,33 +1026,30 @@ impl Widgets {
         light.last=now;
         light.ticking=light.advance(dt);
         let finished=!light.ticking && light.leaving;
-        if !light.ticking {unsafe {let _=KillTimer(self.hwnd,TIMER_LIGHT);}}
         self.paint_light();
         if finished {self.stop_light();}
     }
 
-    fn schedule(&mut self) {
-        if self.blend.is_none() {
-            unsafe { let _ = KillTimer(self.hwnd,TIMER_TRANSITION); }
-        } else if self.paused || REDUCED.with(|v|v.get()) || unsafe { SetTimer(self.hwnd,TIMER_TRANSITION,16,None)==0 } {
-            self.transition(true);
-        }
+    fn transition(&mut self, finish: bool) {
+        self.transition_at(std::time::Instant::now(), finish);
     }
 
-    fn transition(&mut self, finish: bool) {
-        let progress = |t:std::time::Instant| if finish {1.} else {gfx::reveal(t.elapsed().as_secs_f32()/0.21)};
+    /// 无论实际送达多少帧，都从调用时刻而不是调用次数求出叠放切换的进度。
+    fn transition_at(&mut self, now: std::time::Instant, finish: bool) {
         if let Some((start,old,new)) = &self.blend {
-            let k = (progress(*start)*256.).round() as u16;
+            let progress = if finish { 1. } else { gfx::reveal(now.saturating_duration_since(*start).as_secs_f32() / CARD_FADE.as_secs_f32()) };
+            let k = (progress * 256.).round() as u16;
             if let Some(sf) = self.surface.as_mut() {
-                for ((out,&a),&b) in sf.bytes().iter_mut().zip(old).zip(new.data()) {
-                    *out = ((a as u16*(256-k)+b as u16*k+128)>>8) as u8;
+                if k == 256 {
+                    sf.bytes().copy_from_slice(new.data());
+                } else {
+                    for ((out,&a),&b) in sf.bytes().iter_mut().zip(old).zip(new.data()) {
+                        *out = ((a as u16*(256-k)+b as u16*k+128)>>8) as u8;
+                    }
                 }
                 sf.present(self.hwnd,self.pos.0,self.pos.1);
             }
             if k==256 { self.blend=None; }
-        }
-        if self.blend.is_none() {
-            unsafe { let _ = KillTimer(self.hwnd,TIMER_TRANSITION); }
         }
     }
 
@@ -1566,14 +1623,19 @@ impl Widgets {
         if self.surface.as_ref().is_none_or(|sf| (sf.w, sf.h) != self.size) {
             self.surface = Surface::new(self.size.0, self.size.1);
         }
+        // 普通叠放只需要一份终态。仅天气同时需要粒子底图时保留额外副本。
+        let mut weather_frame = None;
         if let Some(sf) = self.surface.as_mut() {
-            self.blend = old.filter(|v| v.len()==pm.data().len())
-                .map(|from| (std::time::Instant::now(),from,pm.clone()));
-            if self.blend.is_none() {
+            if let Some(from) = old.filter(|v| v.len() == pm.data().len()) {
+                if sky.is_some() { weather_frame = Some(pm.clone()); }
+                self.blend = Some((std::time::Instant::now(), from, pm));
+            } else {
+                self.blend = None;
                 sf.bytes().copy_from_slice(pm.data());
                 sf.present(self.hwnd,self.pos.0,self.pos.1);
+                if sky.is_some() { weather_frame = Some(pm); }
             }
-            self.schedule();
+            if self.blend.is_some() && REDUCED.with(|v| v.get()) { self.transition(true); }
         } else { self.shown.clear(); }
         unsafe {
             // UpdateLayeredWindow owns the presented content. Static tiles can
@@ -1581,7 +1643,7 @@ impl Widgets {
             if self.light.is_none() && sky.is_none() && self.deck.len()<2 { self.surface=None; }
             let previous = self.sky.take();
             if previous.is_some() { let _ = KillTimer(self.hwnd, TIMER_SKY); }
-            if let Some(pic) = sky {
+            if let (Some(pic), Some(pm)) = (sky, weather_frame) {
                 let start = previous.filter(|p| p.1==pic).map_or_else(std::time::Instant::now,|p| p.2);
                 self.sky_check=std::time::Instant::now();
                 self.sky = Some((pm, pic, start, true));
@@ -1651,6 +1713,10 @@ impl Widgets {
     // Reuse the rendered card, including text and shadows. No network, font or blur work per frame.
     fn animate_sky(&mut self, pointer_frame:bool) {
         if self.paused || self.blend.is_some() || self.sky.is_none() || self.dragging { return; }
+        // 智能调节只合并可见天气的装饰帧，保留点击、光效、遮挡检测和真实天气数据更新。
+        if !pointer_frame && self.sky.as_ref().is_some_and(|(_, pic, _, visible)|
+            !weather_frame_due(*pic, *visible, crate::frame_pacing::decorations_reduced(), self.sky_check.elapsed()))
+        { return; }
         self.sky_check=std::time::Instant::now();
         let visible = pointer_frame || self.sky_visible();
         if let Some((_,pic,_,was_visible)) = &mut self.sky {
@@ -2845,16 +2911,8 @@ fn client_xy(lp: LPARAM) -> (f32, f32) {
 
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
-        WM_TIMER if wp.0 == TIMER_LIGHT => {
-            with(h, |w| w.light_tick());
-            return LRESULT(0);
-        }
         WM_LEAVE_CARD => {
             with(h, |w| w.pointer_light(None));
-            return LRESULT(0);
-        }
-        WM_TIMER if wp.0 == TIMER_TRANSITION => {
-            with(h, |w| w.transition(false));
             return LRESULT(0);
         }
         WM_TIMER if wp.0 == TIMER_SKY => {
@@ -3410,6 +3468,85 @@ mod tests {
         l.leaving=true;
         assert!(!l.advance(10.));
         assert_eq!(l.power,0.);
+    }
+
+    #[test]
+    fn pointer_deadlines_cover_motion_and_fade_out() {
+        let mut light = Light::new((1., 1.));
+        light.target = (1400., 1000.);
+        let end = light.deadline();
+        let elapsed = end.duration_since(light.last);
+        assert!(elapsed < std::time::Duration::from_millis(400));
+        assert!(!light.advance(elapsed.as_secs_f32()));
+        assert_eq!(light.point, light.target);
+        light.last = end;
+        light.leaving = true;
+        let fade = light.deadline().duration_since(end);
+        assert!(fade < std::time::Duration::from_millis(170));
+        assert!(!light.advance(fade.as_secs_f32()));
+        assert_eq!(light.power, 0.);
+    }
+
+    #[test]
+    fn only_active_cards_request_display_frames() {
+        let mut card = Widgets::blank(0, HWND::default(), false);
+        assert!(!card.needs_frame());
+        card.light = Some(Light::new((46., 14.)));
+        assert!(!card.needs_frame());
+        card.light.as_mut().unwrap().ticking = true;
+        assert!(card.needs_frame());
+        card.paused = true;
+        assert!(!card.needs_frame());
+        card.paused = false;
+        card.stop_light();
+        assert!(!card.needs_frame());
+        let start = std::time::Instant::now();
+        card.sky = Some((Pixmap::new(2, 2).unwrap(), 4, start, true));
+        assert!(!card.needs_frame());
+        card.blend = Some((start, vec![0; 16], Pixmap::new(2, 2).unwrap()));
+        assert!(card.needs_frame());
+        assert_eq!(card.animation_deadline(), Some(start + CARD_FADE));
+        card.transition_at(start + std::time::Duration::from_millis(40), false);
+        assert!(card.needs_frame());
+        card.transition_at(start + std::time::Duration::from_millis(240), false);
+        assert!(!card.needs_frame());
+        assert_eq!(card.animation_deadline(), None);
+    }
+
+    #[test]
+    fn card_fade_tracks_elapsed_time_and_finishes_identically() {
+        use std::time::{Duration, Instant};
+        let sample = |hz: u32| {
+            let mut card = Widgets::blank(0, HWND::default(), false);
+            let start = Instant::now();
+            card.surface = Some(Surface::new(4, 4).unwrap());
+            let mut image = Pixmap::new(4, 4).unwrap();
+            image.fill(Color::WHITE);
+            card.blend = Some((start, vec![0; 64], image));
+            for n in 1..=hz / 10 {
+                card.transition_at(start + Duration::from_secs_f64(n as f64 / hz as f64), false);
+            }
+            let middle = card.surface.as_mut().unwrap().bytes()[0];
+            assert!((1..255).contains(&middle));
+            card.transition(true);
+            assert!(!card.needs_frame());
+            assert!(card.surface.as_mut().unwrap().bytes().iter().all(|&byte| byte == 255));
+            middle
+        };
+        let reference = sample(60);
+        for hz in [30, 90, 120, 240] { assert_eq!(sample(hz), reference); }
+    }
+
+    #[test]
+    fn only_optional_weather_frames_may_be_coalesced() {
+        use std::time::Duration;
+        for pic in [1, 4, 5, 6] {
+            let period = Duration::from_millis(sky_period(pic, true) as u64);
+            assert!(weather_frame_due(pic, true, false, period));
+            assert!(!weather_frame_due(pic, true, true, period));
+            assert!(weather_frame_due(pic, true, true, period * 2));
+            assert!(weather_frame_due(pic, false, true, period));
+        }
     }
 
     #[test]

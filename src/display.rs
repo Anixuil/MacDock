@@ -83,6 +83,69 @@ pub fn secondary() -> Vec<Display> {
     all().into_iter().filter(|d| !d.primary).collect()
 }
 
+/// 在显示拓扑稳定后一次读取所有活动路径。保留分数刷新率，避免 59.94 Hz 被当作 60 Hz 后周期性跳帧。
+pub(crate) fn refresh_periods() -> Vec<(isize, Option<std::time::Duration>)> {
+    use windows::Win32::Devices::Display::*;
+    use windows::Win32::Graphics::Gdi::{DEVMODEW, EnumDisplaySettingsW, ENUM_CURRENT_SETTINGS, MONITORINFOEXW};
+    type Device = [u16; 32];
+    fn active(flags: QUERY_DISPLAY_CONFIG_FLAGS) -> Option<Vec<(Device, std::time::Duration)>> {
+        unsafe {
+            let (mut count, mut modes) = (0, 0);
+            GetDisplayConfigBufferSizes(flags, &mut count, &mut modes).ok().ok()?;
+            if count == 0 || modes == 0 { return None; }
+            let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); count as usize];
+            let mut info = vec![DISPLAYCONFIG_MODE_INFO::default(); modes as usize];
+            QueryDisplayConfig(flags, &mut count, paths.as_mut_ptr(), &mut modes, info.as_mut_ptr(), None).ok().ok()?;
+            let mut result = Vec::new();
+            for path in paths.iter().take(count as usize) {
+                let rate = path.targetInfo.refreshRate;
+                let Some(period) = refresh_period(rate.Numerator, rate.Denominator) else { continue };
+                let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME::default();
+                source.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+                source.header.size = std::mem::size_of_val(&source) as u32;
+                source.header.adapterId = path.sourceInfo.adapterId;
+                source.header.id = path.sourceInfo.id;
+                if DisplayConfigGetDeviceInfo(&mut source.header) == 0 {
+                    result.push((source.viewGdiDeviceName, period));
+                }
+            }
+            Some(result)
+        }
+    }
+    let flags = QDC_ONLY_ACTIVE_PATHS | QDC_VIRTUAL_MODE_AWARE | QDC_VIRTUAL_REFRESH_RATE_AWARE;
+    let paths = active(flags).or_else(|| active(QDC_ONLY_ACTIVE_PATHS)).unwrap_or_default();
+    all().into_iter().map(|screen| unsafe {
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = std::mem::size_of_val(&info) as u32;
+        let key = screen.id.0 as isize;
+        if !GetMonitorInfoW(screen.id, &mut info.monitorInfo).as_bool() { return (key, None); }
+        let period = paths.iter().find(|(name, _)| name == &info.szDevice).map(|(_, t)| *t).or_else(|| {
+            // 远程会话和部分虚拟显示驱动没有可用的活动路径。
+            let mut mode = DEVMODEW::default();
+            mode.dmSize = std::mem::size_of_val(&mode) as u16;
+            EnumDisplaySettingsW(windows::core::PCWSTR(info.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode)
+                .as_bool().then(|| refresh_period(mode.dmDisplayFrequency, 1)).flatten()
+        });
+        (key, period)
+    }).collect()
+}
+
+fn refresh_period(numerator: u32, denominator: u32) -> Option<std::time::Duration> {
+    // GDI 用 0 或 1 表示驱动默认值。异常值不能创建零长度的唤醒周期。
+    if denominator == 0 || numerator <= denominator { return None; }
+    let seconds = denominator as f64 / numerator as f64;
+    (seconds >= 0.000_1).then(|| std::time::Duration::from_secs_f64(seconds))
+}
+
+#[test]
+fn fractional_and_unspecified_refresh_rates_are_distinct() {
+    assert!(refresh_period(60_000, 1001) > refresh_period(60, 1));
+    assert_eq!(refresh_period(120, 1).unwrap().as_nanos(), 8_333_333);
+    for (n, d) in [(0, 0), (0, 1), (1, 1), (60, 0), (u32::MAX, 1)] {
+        assert_eq!(refresh_period(n, d), None);
+    }
+}
+
 fn all() -> Vec<Display> {
     unsafe extern "system" fn each(id: HMONITOR, _: HDC, _: *mut RECT, data: LPARAM) -> BOOL {
         if let Some(d) = Display::read(id) { (*(data.0 as *mut Vec<Display>)).push(d); }

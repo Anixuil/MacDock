@@ -1,23 +1,16 @@
-//! Hang watchdog. Windows only says "stopped interacting with Windows" when the UI thread hangs (1 Dec 2026, no
-//! panic, no dump), so a worker pings the main window every second; when it does not answer for 2 s it samples
-//! the UI thread's stack a few times and writes hang.log: what the loop was doing (the last breadcrumb and window
-//! message) and the module chain of each sample. Release builds are stripped, so macdock frames are offsets, but the
-//! system DLL the thread sits in (winhttp, combase, a driver) and the breadcrumb usually say enough.
+//! Hang watchdog. Record the last UI operation and changes in thread CPU time.
+//! A timeout must never suspend other threads or follow pointers into their live stacks.
 
 use std::sync::atomic::{AtomicIsize, AtomicU32, AtomicU8, Ordering::Relaxed};
 use std::time::Duration;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HMODULE, HWND, LPARAM, WPARAM};
-use windows::Win32::System::Diagnostics::Debug::{
-    GetThreadContext, RtlLookupFunctionEntry, RtlVirtualUnwind, CONTEXT, CONTEXT_FULL_AMD64, UNW_FLAG_NHANDLER,
-};
-use windows::Win32::System::LibraryLoader::{
-    GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-};
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::{
-    GetCurrentThreadId, OpenThread, ResumeThread, SuspendThread, THREAD_GET_CONTEXT, THREAD_QUERY_INFORMATION,
-    THREAD_SUSPEND_RESUME,
+    GetCurrentProcessId, GetCurrentThreadId, GetProcessIdOfThread, GetThreadTimes,
+    OpenThread, THREAD_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, SendMessageTimeoutW, SMTO_NORMAL, WM_NULL};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClassNameW, GetWindowThreadProcessId, SendMessageTimeoutW, SMTO_NORMAL, WM_NULL,
+};
 
 /// What the UI loop is doing now.
 pub const IDLE: u8 = 0;
@@ -44,14 +37,13 @@ pub fn watch(main: HWND) {
     let tid = unsafe { GetCurrentThreadId() };
     let h = main.0 as isize;
     let _ = std::thread::Builder::new().name("hang-watch".into()).spawn(move || {
-        let Ok(thread) = (unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, false, tid) }) else {
-            return;
-        };
         let mut logged = false;
         loop {
             std::thread::sleep(Duration::from_secs(1));
+            let window = HWND(h as *mut _);
+            if unsafe { GetWindowThreadProcessId(window, None) } != tid { return; }
             let mut r = 0usize;
-            let ok = unsafe { SendMessageTimeoutW(HWND(h as *mut _), WM_NULL, WPARAM(0), LPARAM(0), SMTO_NORMAL, 2000, Some(&mut r)) };
+            let ok = unsafe { SendMessageTimeoutW(window, WM_NULL, WPARAM(0), LPARAM(0), SMTO_NORMAL, 2000, Some(&mut r)) };
             if ok.0 != 0 {
                 logged = false; // answering again
                 continue;
@@ -60,68 +52,30 @@ pub fn watch(main: HWND) {
                 continue; // one report per hang
             }
             logged = true;
-            write_report(thread);
-        }
-        #[allow(unreachable_code)]
-        unsafe {
-            let _ = CloseHandle(thread);
+            write_report(tid);
         }
     });
 }
 
-#[repr(C, align(16))]
-struct Ctx(CONTEXT);
-
-/// Return addresses of the suspended thread, innermost first. Nothing here allocates: the thread may hold the heap lock.
-fn sample(thread: HANDLE, out: &mut [u64; 40]) -> usize {
-    let mut n = 0;
-    unsafe {
-        if SuspendThread(thread) == u32::MAX {
-            return 0;
-        }
-        let mut c: Ctx = std::mem::zeroed();
-        c.0.ContextFlags = CONTEXT_FULL_AMD64;
-        if GetThreadContext(thread, &mut c.0).is_ok() {
-            while n < out.len() && c.0.Rip != 0 {
-                out[n] = c.0.Rip;
-                n += 1;
-                let mut base = 0u64;
-                let f = RtlLookupFunctionEntry(c.0.Rip, &mut base, None);
-                if f.is_null() {
-                    // a leaf function: the return address is on top of the stack
-                    if c.0.Rsp == 0 {
-                        break;
-                    }
-                    c.0.Rip = *(c.0.Rsp as *const u64);
-                    c.0.Rsp += 8;
-                } else {
-                    let mut data = std::ptr::null_mut();
-                    let mut frame = 0u64;
-                    RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c.0.Rip, f, &mut c.0, &mut data, &mut frame, None);
-                }
-            }
-        }
-        ResumeThread(thread);
-    }
-    n
+fn ticks(t: FILETIME) -> u64 {
+    (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)
 }
 
-fn module_of(addr: u64) -> String {
+/// 只查询当前进程的线程运行时间。即使目标正处于系统调用或加载器内部，
+/// 诊断也不能挂起它、读取栈指针或在进程内手动展开它的栈。
+fn cpu_time_us(tid: u32) -> Option<u64> {
     unsafe {
-        let mut m = HMODULE::default();
-        let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
-        if GetModuleHandleExW(flags, windows::core::PCWSTR(addr as *const u16), &mut m).is_err() {
-            return format!("{addr:#x}");
-        }
-        let mut buf = [0u16; 260];
-        let len = GetModuleFileNameW(m, &mut buf) as usize;
-        let path = String::from_utf16_lossy(&buf[..len]);
-        let name = path.rsplit('\\').next().unwrap_or(&path).to_string();
-        format!("{name}+{:#x}", addr - m.0 as u64)
+        let thread = OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, tid).ok()?;
+        let (mut created, mut exited, mut kernel, mut user) = Default::default();
+        // 线程号可能已经被其他进程复用。始终在返回前关闭查询句柄。
+        let valid = GetProcessIdOfThread(thread) == GetCurrentProcessId()
+            && GetThreadTimes(thread, &mut created, &mut exited, &mut kernel, &mut user).is_ok();
+        let _ = CloseHandle(thread);
+        valid.then(|| ticks(kernel).saturating_add(ticks(user)) / 10)
     }
 }
 
-fn write_report(thread: HANDLE) {
+fn write_report(tid: u32) {
     let phase = PHASE.load(Relaxed) as usize;
     let detail = DETAIL.load(Relaxed);
     let target = TARGET.load(Relaxed);
@@ -134,15 +88,7 @@ fn write_report(thread: HANDLE) {
         NAMES.get(phase).copied().unwrap_or("?"),
         String::from_utf16_lossy(&class[..cl]),
     );
-    for i in 0..3 {
-        let mut frames = [0u64; 40];
-        let n = sample(thread, &mut frames);
-        s += &format!("sample {i}:\n");
-        for &a in &frames[..n] {
-            s += &format!("  {}\n", module_of(a));
-        }
-        std::thread::sleep(Duration::from_millis(700));
-    }
+    s += &thread_samples("ui", tid, 3);
     // the UI thread may be waiting on one of these (live glass capture, 4 Dec 2026)
     let others: Vec<(&'static str, u32)> = THREADS.lock().map(|t| t.clone()).unwrap_or_default();
     for (name, tid) in others {
@@ -151,7 +97,7 @@ fn write_report(thread: HANDLE) {
     append(&s);
 }
 
-/// Other threads worth a stack in hang.log, newest last.
+/// Other threads whose activity is relevant to a hang, newest last.
 static THREADS: std::sync::Mutex<Vec<(&'static str, u32)>> = std::sync::Mutex::new(Vec::new());
 
 /// Call on a worker thread the UI thread may end up waiting on.
@@ -165,30 +111,48 @@ pub fn register(name: &'static str) {
     }
 }
 
-/// `n` stack samples of thread `tid`, 300 ms apart.
+/// 多次读取活动计数即可区分持续计算和等待。诊断失败时保留原有主循环阶段信息。
 fn thread_samples(name: &str, tid: u32, n: usize) -> String {
-    let Ok(h) = (unsafe { OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, false, tid) }) else {
-        return String::new(); // ended
-    };
-    let mut s = String::new();
+    use std::fmt::Write;
+    let mut result = String::new();
+    let mut last = None;
     for i in 0..n {
-        if i > 0 {
+        if i != 0 {
             std::thread::sleep(Duration::from_millis(300));
         }
-        let mut frames = [0u64; 40];
-        let k = sample(h, &mut frames);
-        s += &format!("thread {name} ({tid}) sample {i}:\n");
-        for &a in &frames[..k] {
-            s += &format!("  {}\n", module_of(a));
+        let Some(cpu) = cpu_time_us(tid) else { break };
+        let _ = write!(result, "thread {name} ({tid}) sample {i}: cpu={cpu}us");
+        if let Some(previous) = last {
+            let _ = write!(result, " delta={}us", cpu.saturating_sub(previous));
         }
+        last = Some(cpu);
+        result.push('\n');
     }
-    unsafe {
-        let _ = CloseHandle(h);
-    }
-    s
+    result
 }
 
-/// Log a worker that got stuck without the UI hanging: what happened, and where each thread sits. Returns at once.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watchdog_can_sample_its_own_thread_without_suspending_it() {
+        let tid = unsafe { GetCurrentThreadId() };
+        let before = cpu_time_us(tid).expect("current thread exists");
+        let report = thread_samples("test", tid, 1);
+        assert!(report.contains("sample 0: cpu="));
+        assert!(cpu_time_us(tid).unwrap() >= before);
+    }
+
+    #[test]
+    fn missing_thread_keeps_the_diagnostic_nonfatal() {
+        assert_eq!(cpu_time_us(0), None);
+        assert!(thread_samples("gone", 0, 2).is_empty());
+        assert_eq!(ticks(FILETIME { dwHighDateTime: 1, dwLowDateTime: 42 }), (1u64 << 32) + 42);
+    }
+}
+
+/// Log worker activity asynchronously when the UI itself remains responsive.
 pub fn report_threads(what: &str, threads: &[(&'static str, u32)]) {
     let what = what.to_string();
     let threads = threads.to_vec();

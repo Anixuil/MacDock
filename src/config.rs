@@ -13,6 +13,7 @@ pub struct Config {
     pub dock_gap: f64,
     /// Which screen edge the dock sits on: "left", "bottom" or "right".
     pub dock_position: String,
+    pub island_only: bool,
     pub hide_taskbar: bool,
     pub menu_bar: bool,
     pub genie: bool,
@@ -21,7 +22,7 @@ pub struct Config {
     /// Slide the dock away until the pointer touches the bottom edge (no space reserved for it).
     pub auto_hide: bool,
     pub hide_maximized: bool,
-    /// Red unread badges from window titles and Action Center toasts.
+    /// Unread counts from window titles and Action Center, or a dot for a Shell flash.
     pub badges: bool,
     /// Host the notification-area icons behind a ^ item in the menu bar.
     pub tray_icons: bool,
@@ -89,13 +90,15 @@ pub struct Config {
     pub hide_speed: f64,
     /// Snap instead of animating: magnification, auto-hide and a very short minimize.
     pub reduce_motion: bool,
+    /// 全局动画帧率上限。0 跟随显示器，保存用户选择，换屏时再决定实际节奏。
+    pub animation_fps: u32,
+    /// 仅在持续高负载时允许合并背景特效更新，默认保留完整效果。
+    pub adaptive_effects: bool,
     /// The dock's glass shows the app windows behind it, captured live (backdrop.rs). Off: the wallpaper only,
     /// for GPUs or drivers that struggle with window capture.
     pub live_glass: bool,
     /// An app's icon bounces while it starts, as on macOS (#18: some want it still).
     pub launch_bounce: bool,
-    /// An app asking for attention (a new message) keeps bouncing until it is opened, instead of five times (#32).
-    pub attention_repeat: bool,
     /// A colour laid over the dock's glass: "none" (clear, the default), "auto" (dark in Windows dark mode,
     /// light otherwise), "dark", "light" or "color" (dock_tint_color).
     pub dock_tint: String,
@@ -202,6 +205,46 @@ pub fn icon_cross(edge: DockEdge, outer: f64, pad: f64, size: f64, bounce: f64) 
 }
 
 impl Config {
+    /// Apply to the runtime copy only. Keep the original preferences for saving and restoring.
+    pub fn apply_island_only(&mut self) {
+        if !self.island_only { return; }
+        self.dock_hidden = true;
+        self.hide_taskbar = false;
+        self.secondary_docks = false;
+        self.auto_hide = false;
+        self.hide_maximized = false;
+        self.dock_status = false;
+        self.right_actions = [false; 4];
+        self.badges = false;
+        self.show_recents = false;
+        self.window_fan = false;
+        self.downloads_stack = false;
+        self.dock_batteries = false;
+        self.live_glass = false;
+        self.launch_bounce = false;
+
+        self.menu_bar = false;
+        self.menu_bar_fullscreen = false;
+        self.tray_icons = false;
+        self.ai_usage = false;
+        self.claude_usage_oauth = false;
+        self.genie = false;
+        self.desktop_widgets = false;
+        self.app_switcher = false;
+        self.alt_backtick = false;
+        self.win_spotlight = false;
+        self.win_launchpad = false;
+        self.win_fullscreen = false;
+        self.spotlight_hotkey = false;
+        self.quick.trigger = 0;
+        self.stage_manager = false;
+        self.stage_sidebar = false;
+        self.seasonal = "off".into();
+        self.snow = false;
+        self.precipitation = "off".into();
+        self.update_check = false;
+    }
+
     /// Per-frame smoothing factor for a rate (1/s) scaled by a speed setting; 1 = jump there now.
     pub fn ease(&self, dt: f64, rate: f64, speed: f64) -> f64 {
         if self.reduce_motion {
@@ -330,6 +373,7 @@ impl Default for Config {
             magnify: 1.55,
             dock_gap: 5.0,
             dock_position: "bottom".into(),
+            island_only: false,
             hide_taskbar: true,
             menu_bar: true,
             genie: true,
@@ -372,9 +416,10 @@ impl Default for Config {
             hide_delay_ms: 350.0,
             hide_speed: 1.0,
             reduce_motion: false,
+            animation_fps: 0,
+            adaptive_effects: false,
             live_glass: true,
             launch_bounce: true,
-            attention_repeat: false,
             dock_tint: "none".into(),
             dock_tint_color: "blue".into(),
             dock_tint_strength: 0.35,
@@ -506,6 +551,7 @@ impl Config {
                 *d = x;
             }
         };
+        b("IslandOnly", &mut c.island_only);
         b("HideTaskbar", &mut c.hide_taskbar);
         b("DockStatus",&mut c.dock_status);
         b("MenuBar", &mut c.menu_bar);
@@ -541,16 +587,20 @@ impl Config {
         b("SwitcherPerWindow", &mut c.switcher_per_window);
         b("AltBacktick", &mut c.alt_backtick);
         b("ReduceMotion", &mut c.reduce_motion);
+        b("AdaptiveEffects", &mut c.adaptive_effects);
         // "DockLiquidGlass" is the name people guessed for it (#12); LiveGlass wins when both are there
         b("DockLiquidGlass", &mut c.live_glass);
         b("LiveGlass", &mut c.live_glass);
         b("LaunchBounce", &mut c.launch_bounce);
-        b("BounceUntilOpened", &mut c.attention_repeat);
         b("WindowsLogo",&mut c.windows_logo);
         b("DockHidden", &mut c.dock_hidden);
         b("WindowDots", &mut c.window_dots);
         b("ClickCycles", &mut c.click_cycles);
         b("MenuBarFullscreen", &mut c.menu_bar_fullscreen);
+        // 缺失、负数、小数和溢出都沿用跟随显示器的默认值，不把非法值截断成另一档。
+        if let Some(fps) = v.remove("AnimationFps").and_then(|x| x.as_u64()).and_then(|n| u32::try_from(n).ok()) {
+            c.animation_fps = fps;
+        }
         c.precipitation = v.remove("Precipitation").and_then(|v| v.as_str().map(String::from))
             .filter(|s| matches!(s.as_str(), "weather" | "rain" | "snow" | "off"))
             .unwrap_or_else(|| if c.snow { "weather".into() } else { "off".into() });
@@ -652,6 +702,7 @@ impl Config {
             "Pinned": self.pinned,
             "IconSize": self.icon_size, "DockSize": self.icon_size, "WindowsLogo":self.windows_logo,"GlassLevels":self.glass,
             "Magnify": self.magnify,
+            "IslandOnly": self.island_only,
             "HideTaskbar": self.hide_taskbar,
             "MenuBar": self.menu_bar,
             "Genie": self.genie,
@@ -699,7 +750,6 @@ impl Config {
             "ReduceMotion": self.reduce_motion,
             "LiveGlass": self.live_glass,
             "LaunchBounce": self.launch_bounce,
-            "BounceUntilOpened": self.attention_repeat,
             "DockTint": self.dock_tint,
             "DockTintColor": self.dock_tint_color,
             "DockTintStrength": self.dock_tint_strength,
@@ -719,6 +769,8 @@ impl Config {
         m.insert("DockBottomGap".into(), json!(self.dock_gap));
         m.insert("DockPosition".into(), json!(self.dock_position));
         m.insert("MenuBarSolidWhenMaximized".into(), json!(self.menu_bar_solid));
+        m.insert("AnimationFps".into(), json!(self.animation_fps));
+        m.insert("AdaptiveEffects".into(), json!(self.adaptive_effects));
         Value::Object(m)
     }
 
@@ -746,14 +798,27 @@ impl Config {
     }
 }
 
-/// The Alt+Tab "this screen only" switch as it is on disk now (read per Alt+Tab, so it applies at once).
-pub fn switcher_this_screen() -> bool {
-    read_disk().and_then(|v| v.get("SwitcherThisScreen").and_then(Value::as_bool)).unwrap_or(Config::default().switcher_this_screen)
+/// 每轮切换只解析一次配置，让两个选项来自同一份快照，下一轮仍能立即读到修改。
+pub fn switcher_options() -> (bool, bool) {
+    let saved = read_disk();
+    switcher_options_from(saved.as_ref())
 }
 
-/// The Alt+Tab "one entry per window" switch as it is on disk now (read per Alt+Tab, so it applies at once).
-pub fn switcher_per_window() -> bool {
-    read_disk().and_then(|v| v.get("SwitcherPerWindow").and_then(Value::as_bool)).unwrap_or(Config::default().switcher_per_window)
+fn switcher_options_from(saved: Option<&Value>) -> (bool, bool) {
+    let flag = |key: &str| saved.and_then(|v| v.get(key)).and_then(Value::as_bool).unwrap_or(false);
+    (flag("SwitcherThisScreen"), flag("SwitcherPerWindow"))
+}
+
+#[test]
+fn switcher_options_use_one_snapshot_and_independent_defaults() {
+    let defaults = Config::default();
+    assert_eq!(switcher_options_from(None), (defaults.switcher_this_screen, defaults.switcher_per_window));
+    for (screen, per_window) in [(false, false), (true, false), (false, true), (true, true)] {
+        let saved = json!({"SwitcherThisScreen": screen, "SwitcherPerWindow": per_window});
+        assert_eq!(switcher_options_from(Some(&saved)), (screen, per_window));
+    }
+    let invalid = json!({"SwitcherThisScreen": "true", "SwitcherPerWindow": true});
+    assert_eq!(switcher_options_from(Some(&invalid)), (false, true));
 }
 
 /// config.json as it is on disk now.
@@ -763,16 +828,94 @@ pub fn read_disk() -> Option<Value> {
 
 /// Set one top-level key in config.json, leaving the rest as it is on disk.
 pub fn save_key(key: &str, value: Value) {
-    if transaction(|old|{
+    if try_save_key(key, value).is_err(){warn_storage();}
+}
+
+/// 首次设置向导需要在落盘成功后才关闭。沿用原有锁、备份及顶层键合并机制。
+pub(crate) fn try_save_key(key: &str, value: Value) -> std::io::Result<()> {
+    transaction(|old|{
         let mut disk=old.cloned().unwrap_or_else(||Config::default().cleaned());
         disk[key]=value;
         disk
-    }).is_err(){warn_storage();}
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn island_only_preserves_normal_preferences_and_masks_runtime_features() {
+        let mut prefs = Config::from_value(Some(json!({"AppsInDock": true}))).unwrap();
+        assert!(!prefs.island_only);
+        let before = prefs.cleaned();
+        prefs.apply_island_only();
+        assert_eq!(prefs.cleaned(), before);
+
+        prefs.island_only = true;
+        prefs.stage_manager = true;
+        prefs.stage_sidebar = true;
+        prefs.win_launchpad = true;
+        prefs.animation_fps = 90;
+        let saved = prefs.cleaned();
+        assert_eq!(saved["IslandOnly"], true);
+        let normal = Config::from_value(Some(saved)).unwrap();
+        assert!(normal.island_only && normal.menu_bar && normal.hide_taskbar && normal.genie);
+        assert!(normal.stage_manager && normal.stage_sidebar && normal.win_launchpad);
+        let mut runtime = normal.clone();
+        runtime.quick.trigger = 1;
+        runtime.apply_island_only();
+        assert!(runtime.island_only && runtime.dock_hidden);
+        assert!(!runtime.hide_taskbar && !runtime.secondary_docks && !runtime.live_glass);
+        assert!(!runtime.menu_bar && !runtime.tray_icons && !runtime.genie && !runtime.desktop_widgets);
+        assert!(!runtime.app_switcher && !runtime.alt_backtick && !runtime.spotlight_hotkey);
+        assert!(!runtime.win_launchpad && !runtime.stage_manager && !runtime.stage_sidebar);
+        assert_eq!(runtime.quick.trigger, 0);
+        assert!(!runtime.snow && runtime.precipitation == "off" && runtime.seasonal == "off");
+        assert_eq!(runtime.animation_fps, 90);
+        assert_eq!(runtime.pinned, normal.pinned);
+        assert_eq!(normal.cleaned(), prefs.cleaned());
+    }
+
+    #[test]
+    fn legacy_attention_bounce_does_not_override_badges_or_launch_animation() {
+        for old in [true, false] {
+            let mut value = json!({
+                "AppsInDock": true, "BounceUntilOpened": old, "Badges": !old, "LaunchBounce": old
+            });
+            Config::clean_visuals(&mut value);
+            let cfg = Config::from_value(Some(value)).unwrap();
+            assert_eq!((cfg.badges, cfg.launch_bounce), (!old, old));
+            assert!(cfg.cleaned().get("BounceUntilOpened").is_none());
+        }
+    }
+
+    #[test]
+    fn animation_settings_survive_cleanup_and_legacy_values_use_defaults() {
+        let legacy = json!({"AppsInDock": true, "MagnifySpeed": 2, "ReduceMotion": true, "Future": {"x": 1}});
+        let mut cfg = Config::from_value(Some(legacy)).unwrap();
+        assert_eq!(cfg.animation_fps, 0);
+        assert!(!cfg.adaptive_effects);
+        for fps in [0, 30, 60, 90, 117, 120, 144, 165, 240, 360, u32::MAX] {
+            for adaptive in [false, true] {
+                cfg.animation_fps = fps;
+                cfg.adaptive_effects = adaptive;
+                let saved = cfg.cleaned();
+                assert_eq!(saved["AnimationFps"], fps);
+                assert_eq!(saved["AdaptiveEffects"], adaptive);
+                assert_eq!(saved["Future"]["x"], 1);
+                let restored = Config::from_value(Some(saved)).unwrap();
+                assert_eq!((restored.animation_fps, restored.adaptive_effects), (fps, adaptive));
+                assert!(restored.reduce_motion);
+            }
+        }
+        for invalid in [json!(null), json!("120"), json!(-1), json!(59.94), json!(4294967296u64)] {
+            let cfg = Config::from_value(Some(json!({
+                "AppsInDock": true, "AnimationFps": invalid, "AdaptiveEffects": "true"
+            }))).unwrap();
+            assert_eq!((cfg.animation_fps, cfg.adaptive_effects), (0, false));
+        }
+    }
 
     #[test]
     #[ignore="run alone in a test process, uses a PID-specific temporary configuration"]

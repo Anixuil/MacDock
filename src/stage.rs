@@ -7,7 +7,7 @@ use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
-use std::{cell::RefCell,time::Instant};
+use std::{cell::RefCell,time::{Duration, Instant}};
 
 use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering};
 pub static TRACK_TAP:AtomicBool=AtomicBool::new(false);
@@ -64,10 +64,8 @@ pub fn tap(p:POINT,down:bool){
 
 const LIMIT:usize=5;
 const CLOSE:usize=1;
-const MOTION:usize=2;
 const FOLLOW:usize=3;
 const EDGE:usize=4;
-const REVEAL:usize=5;
 const START:usize=6;
 const RETURN:usize=7;
 const SETTLE:usize=8;
@@ -129,6 +127,28 @@ fn overlaps(a:RECT,b:RECT)->bool{
 const MARK:windows::core::PCWSTR=w!("MacDock.Stage.v1.parked");
 thread_local! {static RAILS:RefCell<Vec<Rail>>=const{RefCell::new(Vec::new())};}
 pub fn enabled()->bool {RAILS.with(|v|v.try_borrow().is_ok_and(|v|!v.is_empty()))}
+
+// 静止侧栏只保留合成器托管的缩略图。多屏各自计时，不让静止侧栏陪跑。
+pub fn animating() -> bool {
+    RAILS.with(|rails| rails.borrow().iter().any(Rail::animating))
+}
+
+pub fn frame(frames: &mut crate::frame_pacing::Frames) -> bool {
+    RAILS.with(|rails| {
+        let mut updated = false;
+        for rail in rails.borrow_mut().iter_mut().filter(|r| r.animating()) {
+            // 侧栏和真实窗口的交接不是同一条时间线。前者限帧不能阻塞后者。
+            updated |= rail.advance_flight(frames);
+            if rail.sidebar_frame && rail.open && frames.due_by(rail.host, rail.sidebar_deadline) {
+                rail.animate();
+                if rail.sidebar_frame { frames.wake_by(rail.sidebar_deadline); }
+                updated = true;
+            }
+        }
+        updated
+    })
+}
+
 fn rect(x:i32,y:i32,w:i32,h:i32)->RECT {RECT{left:x,top:y,right:x+w,bottom:y+h}}
 fn width(r:RECT)->i32{r.right-r.left}
 fn height(r:RECT)->i32{r.bottom-r.top}
@@ -140,7 +160,8 @@ fn contains(r:RECT,p:POINT)->bool{p.x>=r.left&&p.x<r.right&&p.y>=r.top&&p.y<r.bo
 struct Id(HWND,u32);
 impl Id {
     fn valid(self)->bool {self.1!=0 && shell::window_pid(self.0)==self.1}
-    fn marked(self)->bool {self.valid() && unsafe{GetPropW(self.0,MARK).0 as usize==self.1 as usize}}
+    fn has_marker(self)->bool {unsafe{GetPropW(self.0,MARK).0 as usize==self.1 as usize}}
+    fn marked(self)->bool {self.valid() && self.has_marker()}
     fn park(self) {
         unsafe{
             if !self.valid() || IsIconic(self.0).as_bool() || !eligible(self.0){return;}
@@ -182,7 +203,7 @@ pub fn parked(h:HWND)->bool {
 struct Entry{id:Id,bounds:RECT,title:String,app:String,layout:Option<WINDOWPLACEMENT>}
 impl Entry {
     fn remember(&mut self){
-        if !self.id.valid() || self.id.marked(){return;}
+        if !self.id.valid() || self.id.has_marker(){return;}
         unsafe{
             if IsIconic(self.id.0).as_bool(){return;}
             let mut place=WINDOWPLACEMENT{length:std::mem::size_of::<WINDOWPLACEMENT>() as u32,..Default::default()};
@@ -443,7 +464,24 @@ fn fit(slot:RECT,bounds:RECT)->RECT{
     let h=(height(bounds) as f32*ratio).round() as i32;
     rect(slot.left,slot.top+(height(slot)-h)/2,(width(bounds) as f32*ratio).round() as i32,h)
 }
-const TRAVEL:f32=0.310;
+const TRAVEL: Duration = Duration::from_millis(310);
+const PRIME_HOLD: Duration = Duration::from_millis(16);
+const HANDOFF_LIMIT: Duration = Duration::from_millis(40);
+const RESTORE_LIMIT: Duration = Duration::from_millis(180);
+const RESTORE_POLL: Duration = Duration::from_millis(8);
+const STILL_HOLD: Duration = Duration::from_millis(56);
+const PREVIEW_HOLD: Duration = Duration::from_millis(24);
+const PREVIEW_FADE: Duration = Duration::from_millis(72);
+const SIDEBAR_SETTLE: Duration = Duration::from_millis(450);
+
+// A newer foreground window wins even if FOLLOW is still waiting to run.
+// On another display the old workspace may finish restoring without focus.
+fn pending_after_foreground(pending: (Id, bool), current: Id, same_display: bool) -> Option<(Id, bool)> {
+    if pending.0 == current { return Some(pending); }
+    if same_display { return None; }
+    Some((pending.0, false))
+}
+
 // A live DWM thumbnail also mirrors blank frames from a restoring app.
 // Retain only the composited destination pixels during this handoff.
 struct Still(HWND);
@@ -484,8 +522,8 @@ impl Handoff {
             use windows::Win32::Graphics::Gdi::*;
             let _guard=guard;
             if SetThreadDesktop(desktop)==0{return;}
-            let _=DwmFlush();
-            if start.elapsed().as_millis()>40 || !IsWindowVisible(HWND(owner as *mut _)).as_bool(){return;}
+            // 未确认终态时不能读回旧画面。放弃此副本，沿用实时缩略图交接。
+            if DwmFlush().is_err() || start.elapsed()>HANDOFF_LIMIT || !IsWindowVisible(HWND(owner as *mut _)).as_bool(){return;}
             let Some(mut sf)=gfx::Surface::new(w as u32,h as u32) else{return;};
             let dc=GetDC(HWND::default());
             if dc.is_invalid(){return;}
@@ -521,8 +559,16 @@ struct Flight{
     displayed:std::cell::Cell<f32>,
     pending:Option<(Id,bool)>,landed:Option<Instant>,outgoing:Option<Id>,
     priming:bool,restoring:Option<Instant>,still:Option<Still>,arrived:bool,
+    /// 入口、后台读回及真窗还原的检查独立于缩略图绘制频率。
+    next_check: Option<Instant>,
 }
-impl Drop for Flight{fn drop(&mut self){self.still=None;self.tracks.clear();unsafe{let _=DestroyWindow(self.host);}}}
+impl Drop for Flight{
+    fn drop(&mut self){
+        self.still=None;
+        self.tracks.clear();
+        if !self.host.is_invalid(){unsafe{let _=DestroyWindow(self.host);}}
+    }
+}
 impl Flight{
     fn sweep(s:RECT,group:&Group,back:bool)->Option<Self>{
         if !crate::flyout::motion(){return None;}
@@ -583,6 +629,7 @@ impl Flight{
         self.restoring=None;
         self.pending=None;
         self.priming=false;
+        self.next_check=None;
         self.step();
         drop(old);
         true
@@ -591,18 +638,51 @@ impl Flight{
         unsafe{
             let host=CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP|WS_EX_LAYERED|WS_EX_TOPMOST|WS_EX_TRANSPARENT|WS_EX_TOOLWINDOW|WS_EX_NOACTIVATE,
                 w!("STATIC"),w!("Stage motion"),WS_POPUP,s.left,s.top,width(s),height(s),None,None,GetModuleHandleW(None).ok()?,None).ok()?;
-            let f=Self{host,handoff:None,tracks:Vec::new(),start:Instant::now(),displayed:Default::default(),pending:None,landed:None,outgoing:None,priming:false,restoring:None,still:None,arrived:false};
+            let f=Self::for_host(host);
             SetLayeredWindowAttributes(host,COLORREF(0),255,LWA_ALPHA).ok()?;
             Some(f)
         }
     }
-    fn progress(&self)->f32{(self.start.elapsed().as_secs_f32()/TRAVEL).min(1.)}
+    fn for_host(host: HWND) -> Self {
+        Self {
+            host, handoff: None, tracks: Vec::new(), start: Instant::now(), displayed: Default::default(),
+            pending: None, landed: None, outgoing: None, priming: false, restoring: None, still: None, arrived: false,
+            next_check: None,
+        }
+    }
+
+    fn fade_hold(&self) -> Duration {
+        if self.still.is_some() { STILL_HOLD } else { PREVIEW_HOLD }
+    }
+
+    fn end(&self) -> Instant {
+        match self.landed {
+            Some(at) => at + self.fade_hold() + PREVIEW_FADE,
+            None => self.start + TRAVEL,
+        }
+    }
+
+    /// 真窗正在恢复或等待后台帧时，按最长等待时间和检查间隔中更早者唤醒。
+    fn check_deadline(&self, now: Instant) -> Option<Instant> {
+        if let Some(start) = self.restoring {
+            return Some((start + RESTORE_LIMIT).min(now + RESTORE_POLL));
+        }
+        if self.arrived && self.pending.is_some() {
+            return Some(self.handoff.as_ref().map_or(now, |read| {
+                (read.start + HANDOFF_LIMIT).min(now + RESTORE_POLL)
+            }));
+        }
+        None
+    }
     fn step(&self)->bool{
-        let t=if self.priming{0.}else{self.progress()};
+        self.step_at(Instant::now())
+    }
+    fn step_at(&self, now: Instant) -> bool {
+        let t=if self.priming{0.}else{(now.saturating_duration_since(self.start).as_secs_f32()/TRAVEL.as_secs_f32()).min(1.)};
         self.displayed.set(t);
         let fade=self.landed.map_or(1.,|at|{
-            let hold=if self.still.is_some(){0.056}else{0.024};
-            let t=((at.elapsed().as_secs_f32()-hold)/0.072).clamp(0.,1.);
+            let elapsed = now.saturating_duration_since(at).saturating_sub(self.fade_hold());
+            let t = (elapsed.as_secs_f32() / PREVIEW_FADE.as_secs_f32()).min(1.);
             1.-t*t*(3.-2.*t)
         });
         if let Some(ref still)=self.still{
@@ -676,14 +756,15 @@ struct Rail{
     shell:shell::Shell,first:usize,full_owner:Option<Id>,expanded:bool,spread:Spring,flat:bool,scene:Option<Scene>,scroll:Scroll,
     host:HWND, overlay:Option<HWND>, badge_buf:Option<gfx::Surface>, screen:RECT, scale:f32, area:RECT, groups:Vec<Group>, thumbs:Vec<Fan>,
     rows:RowMotion,scratch:Option<gfx::Surface>,
-    reveal:Spring, lift:[Spring;LIMIT], tick:Instant, closing:bool,
+    reveal:Spring, lift:[Spring;LIMIT], tick:Instant, closing:bool, sidebar_frame:bool,
+    sidebar_deadline: Instant,
     icons:Vec<(Id,Option<tiny_skia::Pixmap>)>,sources:Vec<Id>,page:usize,visible:usize,hot:Option<usize>,drag:Option<(Id,POINT)>,
     peek:Option<Id>,open:bool,blocked:bool,engaged:bool,flight:Option<Flight>,follow:Option<Id>,
 }
 impl Drop for Rail{
     fn drop(&mut self){
         self.thumbs.clear();self.flight=None; if let Some(o)=self.overlay.take(){unsafe{let _=DestroyWindow(o);}}
-        unsafe{let _=DestroyWindow(self.host);}
+        if !self.host.is_invalid(){unsafe{let _=DestroyWindow(self.host);}}
     }
 }
 unsafe extern "system" fn proc(h:HWND,msg:u32,wp:WPARAM,lp:LPARAM)->LRESULT{
@@ -721,19 +802,54 @@ impl Rail {
             RegisterClassW(&wc);
             let host=CreateWindowExW(WS_EX_NOACTIVATE|WS_EX_TOOLWINDOW|WS_EX_TOPMOST|WS_EX_LAYERED,class,
                 w!("台前调度"),WS_POPUP,0,0,1,1,None,None,instance,None).ok()?;
-            let mut r=Self{shell:shell::Shell::default(),first:0,full_owner:None,expanded:false,spread:Spring::default(),flat:false,scene:None,scroll:Scroll::default(),host,overlay:None,badge_buf:None,screen:d.rect,area:d.rect,scale:(d.scale as f32).clamp(0.8,2.5),groups:vec![],
-                thumbs:vec![],rows:RowMotion::default(),scratch:None,reveal:Spring::default(),lift:Default::default(),tick:Instant::now(),closing:false,icons:vec![],sources:vec![],page:0,visible:0,hot:None,drag:None,peek:None,open:false,blocked:false,engaged:false,flight:None,follow:None};
+            let mut r=Self::for_host(host,d.rect,d.scale as f32);
             r.collapse();
             Some(r)
         }
     }
+    fn for_host(host: HWND, screen: RECT, scale: f32) -> Self {
+        Self {
+            shell: shell::Shell::default(), first: 0, full_owner: None, expanded: false,
+            spread: Spring::default(), flat: false, scene: None, scroll: Scroll::default(),
+            host, overlay: None, badge_buf: None, screen, area: screen, scale: scale.clamp(0.8, 2.5),
+            groups: vec![], thumbs: vec![], rows: RowMotion::default(), scratch: None,
+            reveal: Spring::default(), lift: Default::default(), tick: Instant::now(), closing: false,
+            sidebar_deadline: Instant::now(),
+            sidebar_frame: false, icons: vec![], sources: vec![], page: 0, visible: 0,
+            hot: None, drag: None, peek: None, open: false, blocked: false, engaged: false,
+            flight: None, follow: None,
+        }
+    }
     fn px(&self,v:f32)->i32{(self.scale*v).round() as i32}
+    fn animating(&self) -> bool {
+        !self.blocked && (self.flight.is_some() || (self.open && self.sidebar_frame))
+    }
+
+    /// 休眠时间不参与弹簧计算，活动期间的真实帧距则全部保留。
+    fn wake_sidebar(&mut self) {
+        if !self.sidebar_frame {
+            self.tick = Instant::now();
+            self.sidebar_deadline = self.tick;
+            self.sidebar_frame = true;
+        }
+    }
+
+    fn sidebar_elapsed(&mut self, now: Instant) -> f32 {
+        let elapsed = now.saturating_duration_since(self.tick);
+        if now >= self.sidebar_deadline {
+            self.sidebar_deadline = now + SIDEBAR_SETTLE;
+        }
+        self.tick = now;
+        // 解析阻尼的长步进可直接趋于稳定。只截断休眠或调试挂起造成的极端间隔。
+        elapsed.as_secs_f32().min(1.)
+    }
     fn collapse(&mut self){
         if let Some(o)=self.overlay.take(){unsafe{let _=DestroyWindow(o);}}
         self.thumbs.clear();self.scene=None;self.scroll=Scroll::default();self.badge_buf=None;self.spread=Spring::default();self.expanded=false;self.open=false;self.hot=None;self.drag=None;self.icons.clear();self.sources.clear();self.page=0;
         self.scratch=None;
         self.rows=RowMotion::default();self.reveal=Spring::default();self.lift=Default::default();self.closing=false;
-        for t in [CLOSE,EDGE,REVEAL]{cancel(self.host,t);}
+        self.sidebar_frame=false;
+        for t in [CLOSE,EDGE]{cancel(self.host,t);}
         self.area=rect(self.screen.left+inset(self.screen),self.screen.top+height(self.screen)/4,self.px(4.).max(3),height(self.screen)/2);
         if self.blocked {unsafe{let _=ShowWindow(self.host,SW_HIDE);}return;}
         if let Some(mut sf)=gfx::Surface::new(width(self.area) as u32,height(self.area) as u32){
@@ -744,8 +860,10 @@ impl Rail {
             unsafe{let _=ShowWindow(self.host,SW_SHOWNOACTIVATE);}
         }
     }
-    fn scan(&mut self){
-        if self.pending().is_some(){return;}
+    // Return the actual foreground member at the end of enumeration. It may
+    // have changed while querying the shell, or have left this display.
+    fn scan(&mut self) -> Option<Id> {
+        if self.pending().is_some(){return None;}
         let mut found=Vec::new();
         for a in self.shell.app_windows(){
             let id=Id(a.hwnd,a.pid);
@@ -764,7 +882,9 @@ impl Rail {
         }
         reconcile(&mut self.groups,found);
         let fg=unsafe{GetForegroundWindow()};
-        if let Some(id)=self.groups.iter().flatten().find(|e|e.id.0==fg).map(|e|e.id){select(&mut self.groups,id,false);}
+        let id=self.groups.iter().flatten().find(|e|e.id.0==fg)?.id;
+        select(&mut self.groups,id,false);
+        Some(id)
     }
 
     fn pending(&self)->Option<Id>{self.flight.as_ref()?.pending.map(|v|v.0)}
@@ -794,9 +914,12 @@ impl Rail {
         if self.wide(){self.px(221.*self.unit())}else{self.px(156.)}
     }
     fn room(&self)->bool{
-        if !SIDEBAR.get() || self.blocked || !self.engaged || self.available()==0 ||
+        if !SIDEBAR.get() || self.blocked || !self.engaged ||
             crate::desktop_slide::active() || crate::overview::awake(){return false;}
-        let h=self.pitch()*self.compact_count() as i32;
+        let first=self.base();
+        let count=self.compact_count(self.groups.len()-first);
+        if count==0{return false;}
+        let h=self.pitch()*count as i32;
         let zone=rect(self.screen.left+inset(self.screen),self.screen.top+(height(self.screen)-h)/2,
             self.compact_width()+self.px(8.),h);
         let obstructs=|hwnd:HWND|unsafe{
@@ -810,24 +933,26 @@ impl Rail {
         };
         // Query live geometry only on existing shell events. Parked groups
         // keep their old bounds, which must not obstruct the current group.
-        if self.base()==1 && self.groups[0].iter().any(|e|obstructs(e.id.0)){return false;}
+        if first==1 && self.groups[0].iter().any(|e|obstructs(e.id.0)){return false;}
         let fg=unsafe{GetForegroundWindow()};
+        if first==1 && self.groups[0].iter().any(|e|e.id.0==fg){return true;}
         crate::is_desktop(fg) || shell::window_pid(fg)==std::process::id() || !obstructs(fg)
     }
     fn sync_sidebar(&mut self){
         if self.blocked || self.drag.is_some(){return;}
         if self.room(){
+            let first=self.base();
             let dirty=!self.open || self.closing || self.expanded || self.hot.is_some() ||
-                self.page!=0 || self.first!=self.base() ||
-                !self.sources.iter().copied().eq(self.groups.iter().skip(self.base())
-                    .take(self.compact_count()).map(|g|g[0].id));
+                self.page!=0 || self.first!=first ||
+                !self.sources.iter().copied().eq(self.groups.iter().skip(first)
+                    .take(self.compact_count(self.groups.len()-first)).map(|g|g[0].id));
             if !dirty{return;}
             self.fold();self.closing=false;
             self.open=true;
             cancel(self.host,CLOSE);
-            self.animate();
+            self.wake_sidebar();
         }else if self.open && !self.closing{
-            self.fold();self.closing=true;self.animate();
+            self.fold();self.closing=true;self.wake_sidebar();
         }
     }
     fn outside(&self,p:POINT)->bool{
@@ -836,7 +961,7 @@ impl Rail {
     fn block(&mut self,blocked:bool){
         if self.blocked==blocked{return;}
         self.blocked=blocked;self.flight=None;self.follow=None;
-        for t in [MOTION,FOLLOW,START,RETURN,SETTLE]{cancel(self.host,t);}
+        for t in [FOLLOW,START,RETURN,SETTLE]{cancel(self.host,t);}
         self.collapse();
         if !blocked{timer(self.host,START,150);}
     }
@@ -845,8 +970,13 @@ impl Rail {
     fn arc_scale(&self)->f32{(height(self.screen) as f32/1080.).min(width(self.screen) as f32/1480.).min(1.55)}
     fn arc_h(&self)->i32{(986.*self.arc_scale()).round() as i32}
     fn distance(&self,i:usize)->f32{self.page as f32+i as f32-self.scroll.at}
-    fn compact_count(&self)->usize{
-        self.available().min(((height(self.screen)-self.px(130.))/self.pitch()).clamp(1,4) as usize)
+    fn compact_count(&self, available: usize)->usize{
+        available.min(((height(self.screen)-self.px(130.))/self.pitch()).clamp(1,4) as usize)
+    }
+    // Painting and hit testing use the same range. Rechecking the first
+    // window's PID and stage marker for every card can mix two layouts.
+    fn displayed_count(&self) -> usize {
+        self.compact_count(self.groups.len().saturating_sub(self.first))
     }
     fn pitch(&self)->i32{if self.wide(){self.px(150.*self.unit())}else{self.px(113.)}}
     fn index_before_expand(&self,p:POINT)->usize{
@@ -855,7 +985,7 @@ impl Rail {
     fn visibility(&self,i:usize,id:Id)->f32{
         let mut alpha=(self.reveal.v*(1.+0.07*i as f32)-0.07*i as f32).clamp(0.,1.)*self.rows.opacity[i];
         if self.arc(){
-            let start=if i+self.page<self.compact_count(){1.}else{0.};
+            let start=if i+self.page<self.displayed_count(){1.}else{0.};
             let end=((2.5-self.distance(i).abs())*2.).clamp(0.,1.);
             alpha*=start+(end-start)*self.spread.v;
         }
@@ -895,7 +1025,7 @@ impl Rail {
             let center=self.arc_h() as f32*0.5+k*d.signum()*(244.*v-24.*v*v+90.*(v-2.).max(0.));
             let left=(26.+96.*(1.-(v*0.5).powi(2)).max(0.)+7.*z-(1.-at)*554.)*k;
             let t=self.spread.v;
-            let start_y=self.arc_h() as f32*0.5+self.pitch() as f32*(self.page as f32+i as f32+self.rows.offset[i]+0.5-self.compact_count() as f32*0.5);
+            let start_y=self.arc_h() as f32*0.5+self.pitch() as f32*(self.page as f32+i as f32+self.rows.offset[i]+0.5-self.displayed_count() as f32*0.5);
             let mix=|a:f32,b:f32|a+(b-a)*t;
             let w=mix(self.px(165.+17.*z) as f32*self.unit(),w);
             let h=mix(self.px(112.+13.*z) as f32*self.unit(),h);
@@ -907,15 +1037,13 @@ impl Rail {
     }
     fn show(&mut self){
         if self.blocked{return;}
-        self.scan();
-        if self.pending().is_none() && self.groups.first().is_some_and(|g|g[0].id.0==unsafe{GetForegroundWindow()}){self.apply(false);}
+        if self.scan().is_some(){self.apply(false);}
         self.spread=Spring::default();self.expanded=false;self.closing=false;
         self.open=true;
         self.page=0;
         self.reset_scroll();
         timer(self.host,CLOSE,240);
-        self.tick=Instant::now();
-        self.animate();
+        self.wake_sidebar();
     }
     fn reset_scroll(&mut self){
         let pos=if self.arc() && self.available()>=3{1.}else{0.};
@@ -923,9 +1051,7 @@ impl Rail {
     }
     fn animate(&mut self){
         if !self.open{return;}
-        let elapsed=self.tick.elapsed().as_secs_f32();
-        let dt=if elapsed>0.12 {0.012}else{elapsed.min(0.05)};
-        self.tick=Instant::now();
+        let dt = self.sidebar_elapsed(Instant::now());
         let snap=!crate::flyout::motion();
         let mut more=self.reveal.step(!self.closing,dt*0.86,snap);
         if self.arc(){
@@ -948,7 +1074,8 @@ impl Rail {
             let next=self.index(cursor());
             if self.hot!=next {self.hot=next;more=true;}
         }
-        if more || self.rows.start.is_some(){timer(self.host,REVEAL,15);}else{cancel(self.host,REVEAL);self.scratch=None;}
+        self.sidebar_frame=more || self.rows.start.is_some();
+        if !self.sidebar_frame {self.scratch=None;}
     }
     fn paint(&mut self){
         if !self.open {return;}
@@ -960,7 +1087,7 @@ impl Rail {
             self.scroll.goal=self.scroll.goal.clamp(0.,end);
             self.scroll.at=self.scroll.at.clamp(0.,end);
             self.page=(self.scroll.at.round() as usize).saturating_sub(2);
-            if self.arc(){LIMIT}else{self.compact_count()}
+            if self.arc(){LIMIT}else{self.compact_count(count)}
         }else{((height(self.screen)-self.px(164.))/self.pitch()).clamp(1,4) as usize};
         self.visible=count.min(max);
         self.page=self.page.min(count.saturating_sub(self.visible));
@@ -968,9 +1095,15 @@ impl Rail {
         let ids=std::array::from_fn(|i|entries.get(i).map(|g|g[0].id));
         let glide=self.wide() && !self.closing && self.reveal.v>0.95 &&
             (!self.arc() || !self.expanded) && crate::flyout::motion();
-        let was_moving=self.rows.start.is_some();
         self.rows.update(ids,Instant::now(),glide,&mut self.lift);
-        if !was_moving && self.rows.start.is_some(){timer(self.host,REVEAL,15);}
+        if let Some(start) = self.rows.start {
+            if !self.sidebar_frame {
+                self.sidebar_frame = true;
+                self.tick = start;
+            }
+            // 最后一行延迟最多 4 × 14 ms；限帧时仍需准时完成最后一次重排。
+            self.sidebar_deadline = self.sidebar_deadline.min(start + Duration::from_millis(342));
+        }
         if !self.sources.iter().copied().eq(entries.iter().map(|g|g[0].id)){
             let mut i=self.sources.len();
             while i>0 {
@@ -1022,7 +1155,7 @@ impl Rail {
                 });
             }
             if wide && pix.is_none(){
-                if let (Some(path),_)=shell::Shell::default().process_info(id.1){
+                if let (Some(path),_)=self.shell.process_info(id.1){
                     pix=shell::icon(&path,side as u32).filter(|p|p.width()==side as u32 && p.height()==side as u32);
                 }
             }
@@ -1067,7 +1200,7 @@ impl Rail {
             let lean=if wide{1.-0.58*z}else{1.-0.88*z};
             let fan=self.sources.iter().position(|&id|id==e.id);
             let projected=fan.is_some_and(|j|self.thumbs[j].plane.is_some());
-            let compact_d=(self.page+i) as f32+self.rows.offset[i]-(self.compact_count() as f32-1.)*0.5;
+            let compact_d=(self.page+i) as f32+self.rows.offset[i]-(self.compact_count(count) as f32-1.)*0.5;
             let dist=if self.arc(){compact_d+(self.distance(i)-compact_d)*self.spread.v}else{compact_d};
             let tilt=if projected{-dist.clamp(-1.6,1.6)*(4.5+4.*self.spread.v)*self.arc_scale()*lean}else{0.};
             let depth=if projected{(0.115+0.045*dist.abs().min(2.))*lean}else{0.};
@@ -1183,7 +1316,6 @@ impl Rail {
         let Some(group)=self.groups.first_mut() else{return;};
         if !group.iter().all(|e|e.id.valid() && !e.id.marked() && unsafe{eligible(e.id.0) && !IsIconic(e.id.0).as_bool()}){return;}
         self.flight=Flight::sweep(self.screen,group,false);
-        if self.flight.is_some(){timer(self.host,MOTION,16);}
         for e in group.iter_mut(){e.remember();e.id.park();}
         if group.iter().all(|e|e.id.marked()){self.peek=Some(group[0].id);}
         else{for e in group.iter(){e.restore();}}
@@ -1206,16 +1338,15 @@ impl Rail {
         if let Some(f)=self.flight.as_mut().filter(|_|id.marked()){
             f.pending=Some((id,focus));
             f.start=Instant::now();
-            if unsafe{SetTimer(self.host,MOTION,12,None)}!=0 {
-                self.peek=None;
-                // Give the compositor a frame with both the old window and
-                // its stationary preview before minimizing the source.
-                f.priming=f.outgoing.is_some();
-                if !f.priming {self.park_background();}
-                self.hot=None;
-                self.sync_sidebar();
-                return;
-            }
+            self.peek=None;
+            // Give the compositor a frame with both the old window and
+            // its stationary preview before minimizing the source.
+            f.priming=f.outgoing.is_some();
+            f.next_check=None;
+            if !f.priming {self.park_background();}
+            self.hot=None;
+            self.sync_sidebar();
+            return;
         }
         self.flight=None;
         self.apply(focus);
@@ -1230,42 +1361,79 @@ impl Rail {
             }
         }
     }
+    /// 首帧和终态先交给合成器。等待后台读回或窗口恢复时只检查状态，不重复提交同一画面。
+    fn advance_flight(&mut self, frames: &mut crate::frame_pacing::Frames) -> bool {
+        let Some(flight) = self.flight.as_mut() else { return false; };
+        let now = Instant::now();
+        if flight.priming && flight.next_check.is_none() {
+            let ready = flight.start + PRIME_HOLD;
+            flight.next_check = Some(ready);
+            frames.require_composition();
+            frames.wake_by(ready);
+            return false;
+        }
+        if let Some(check) = flight.next_check {
+            if now < check {
+                frames.wake_by(check);
+                return false;
+            }
+            flight.next_check = None;
+        } else if !frames.due_by(flight.host, flight.end()) {
+            return false;
+        }
+        let priming = flight.priming;
+        let arrived = flight.arrived;
+        let restoring = flight.restoring.is_some();
+        self.motion_tick();
+        if let Some(flight) = self.flight.as_mut() {
+            if (!arrived && flight.arrived) || (!restoring && flight.restoring.is_some()) {
+                frames.require_composition();
+            }
+            flight.next_check = flight.check_deadline(Instant::now());
+            if let Some(check) = flight.next_check {
+                frames.wake_by(check);
+            } else if priming {
+                // 源窗口已让位，立即开始首个运动帧，后续再按用户的帧率上限推进。
+                frames.wake_by(flight.start);
+            } else if let Some(landed) = flight.landed.filter(|_| restoring) {
+                frames.wake_by(landed + flight.fade_hold());
+            }
+        }
+        true
+    }
+
     fn motion_tick(&mut self){
         let Some(f)=self.flight.as_mut() else{return;};
         if f.priming {
-            if f.start.elapsed().as_millis()<16 {
-                timer(self.host,MOTION,10);
+            if f.start.elapsed()<PRIME_HOLD {
                 return;
             }
             f.priming=false;
             f.start=Instant::now();
             self.park_background();
-            timer(self.host,MOTION,12);
             return;
         }
         if let Some(at)=f.restoring{
-            if at.elapsed().as_millis()<180 && f.tracks.iter().any(|(_,id,_,_)|
+            if at.elapsed()<RESTORE_LIMIT && f.tracks.iter().any(|(_,id,_,_)|
                 Some(*id)!=f.outgoing && id.valid() && unsafe{IsIconic(id.0).as_bool()}){
-                timer(self.host,MOTION,12);
                 return;
             }
             // Restore latency must never consume the crossfade budget.
             f.restoring=None;
             f.landed=Some(Instant::now());
         }
-        let more=f.step();
+        let more=!(f.arrived && f.pending.is_some()) && f.step();
         if !more {
-            if f.pending.is_some() && f.outgoing.is_some() && !f.arrived{
+            if f.pending.is_some() && !f.arrived{
                 // Allow the final geometry to reach the compositor first.
                 f.arrived=true;
-                if let Some((id,_))=f.pending {
+                if let Some((id,_))=f.pending.filter(|_| f.outgoing.is_some()) {
                     if id.marked() && unsafe{IsIconic(id.0).as_bool()} {
                         if let Some((_,_,_,dest))=f.tracks.iter().find(|v|v.1==id){
                             f.handoff=unsafe{Handoff::begin(f.host,*dest)};
                         }
                     }
                 }
-                timer(self.host,MOTION,16);
                 return;
             }
             if let Some(read)=f.handoff.take() {
@@ -1273,9 +1441,8 @@ impl Rail {
                     Ok(pixels) if read.start.elapsed().as_millis()<=64 && f.pending.is_some_and(|(id,_)|id.marked() && unsafe{IsIconic(id.0).as_bool()})=>{
                         f.still=unsafe{Still::present(f.host,pixels)};
                     }
-                    Err(std::sync::mpsc::TryRecvError::Empty) if read.start.elapsed().as_millis()<40=>{
+                    Err(std::sync::mpsc::TryRecvError::Empty) if read.start.elapsed()<HANDOFF_LIMIT=>{
                         f.handoff=Some(read);
-                        timer(self.host,MOTION,10);
                         return;
                     }
                     _=>{} // The live DWM thumbnail remains through the fade.
@@ -1286,10 +1453,9 @@ impl Rail {
                     // Keep the last frame opaque through asynchronous restore.
                     f.restoring=Some(Instant::now());
                     self.apply(focus);
-                    if self.open{self.paint();}
+                    if self.open{self.wake_sidebar();}
                     self.sync_sidebar();
                     timer(self.host,SETTLE,110);
-                    timer(self.host,MOTION,12);
                     return;
                 }
                 self.flight=None;
@@ -1299,15 +1465,14 @@ impl Rail {
             self.flight=None;
         }else{
             if f.outgoing.is_some() && f.pending.is_some() && f.displayed.get()>0.68 && self.open && !self.closing {
-                self.paint();
+                self.wake_sidebar();
             }
-            timer(self.host,MOTION,12);
         }
     }
     fn return_slot(&self)->RECT{
         let k=if self.wide(){self.unit()}else{1.};
         let h=self.px(if self.wide(){112.*k}else{72.});
-        let center=height(self.screen)/2-self.pitch()*(self.compact_count().max(1) as i32-1)/2;
+        let center=height(self.screen)/2-self.pitch()*(self.compact_count(self.available()).max(1) as i32-1)/2;
         rect(inset(self.screen)+self.px(18.*k),center-h/2,self.px(if self.wide(){165.*k}else{111.}),h)
     }
     fn choose(&mut self,id:Id,join:bool,slot:usize){
@@ -1325,7 +1490,6 @@ impl Rail {
         if !select(&mut self.groups,id,join){return;}
         self.follow=None;cancel(self.host,FOLLOW);
         let mut last=self.flight.take();
-        cancel(self.host,MOTION);
         if changed {
             let out=if join{None}else{old.as_ref()};
             let incoming=&self.groups[0][0];
@@ -1345,11 +1509,10 @@ impl Rail {
             self.follow=Some(id);timer(self.host,FOLLOW,450);return;
         }
         if self.pending().is_some(){
-            self.flight=None;cancel(self.host,MOTION);
+            self.flight=None;
             if self.open{self.paint();}
         }
-        self.scan();
-        if self.groups.first().is_some_and(|g|g[0].id==id){
+        if self.scan()==Some(id){
             self.apply(false);
             self.hot=None;self.sync_sidebar();
         }
@@ -1376,7 +1539,7 @@ impl Rail {
                     let hot=self.index(p);
                     if self.hot!=hot || self.closing {
                         if hot.is_some() && self.arc(){self.expanded=true;}
-                        self.closing=false;self.hot=hot;self.animate();
+                        self.closing=false;self.hot=hot;self.wake_sidebar();
                     }
                 }
             }
@@ -1396,9 +1559,7 @@ impl Rail {
                     }
                     EDGE if !self.open && !self.outside(p)=>self.show(),
                     CLOSE if self.open && self.drag.is_none() && self.outside(p)=>self.sync_sidebar(),
-                    REVEAL=>self.animate(),
                     FOLLOW=>self.follow(),
-                    MOTION=>self.motion_tick(),
                     _=>{}
                 }
             }
@@ -1444,7 +1605,7 @@ impl Rail {
                     self.scroll.wheel((wp>>16) as i16,count);
                     self.closing=false;
                     self.hot=None;
-                    self.animate();
+                    self.wake_sidebar();
                     return;
                 }
                 let old=self.page;
@@ -1562,7 +1723,7 @@ pub fn activate_parked(h:HWND)->bool{
     })
 }
 pub fn foreground(h:HWND){
-    if !enabled(){return;}
+    if !enabled() || h!=unsafe{GetForegroundWindow()}{return;}
     if crate::is_desktop(h){
         RAILS.with(|v|for r in v.borrow().iter(){if r.engaged {timer(r.host,RETURN,180);}});
         return;
@@ -1571,11 +1732,24 @@ pub fn foreground(h:HWND){
     unsafe{
         if !eligible(h) || IsIconic(h).as_bool() || GetWindowRect(h,&mut b).is_err(){return;}
     }
+    let current=Id(h,shell::window_pid(h));
+    if current.1==0{return;}
     let p=POINT{x:b.left+width(b)/2,y:b.top+height(b)/2};
     RAILS.with(|v|for r in v.borrow_mut().iter_mut(){
-        if !r.blocked && contains(r.screen,p) && r.drag.is_none()
-            && !(r.engaged && r.groups.first().is_some_and(|g|g[0].id.0==h && g[0].id.valid() && !g[0].id.marked())){
-            r.follow=Some(Id(h,shell::window_pid(h)));
+        if r.blocked {continue;}
+        let local=contains(r.screen,p);
+        if let Some(f)=r.flight.as_mut() {
+            if let Some(pending)=f.pending {
+                f.pending=pending_after_foreground(pending,current,local);
+                if f.pending.is_none(){
+                    r.flight=None;
+                    if r.open { r.wake_sidebar(); }
+                }
+            }
+        }
+        if local && r.drag.is_none() && r.follow!=Some(current)
+            && !(r.engaged && r.groups.first().is_some_and(|g|g[0].id==current && !current.has_marker())){
+            r.follow=Some(current);
             timer(r.host,FOLLOW,82);
         }
     });
@@ -1597,7 +1771,142 @@ pub fn moved(h:HWND){
 #[cfg(test)]
 mod tests{
     use super::*;
+    use std::time::Duration;
     fn fake(n:usize)->Entry{Entry{id:Id(HWND(n as *mut _),n as u32),bounds:rect(80,50,800,600),app:n.to_string(),layout:None,title:n.to_string()}}
+
+    #[test]
+    fn flight_uses_each_display_frame_and_keeps_its_duration() {
+        let mut flight = Flight::for_host(HWND::default());
+        for hz in [1, 5, 10, 15, 30, 60, 120, 144, 165, 240] {
+            let mut previous = 0.;
+            let mut frames = 0;
+            for index in 1..=hz {
+                let elapsed = Duration::from_secs_f64(index as f64 / hz as f64);
+                let moving = flight.step_at(flight.start + elapsed);
+                let progress = flight.displayed.get();
+                assert!(progress > previous, "stale frame at {hz} Hz, frame {index}");
+                previous = progress;
+                frames += 1;
+                if !moving { break; }
+            }
+            assert_eq!(previous, 1.);
+            assert_eq!(frames, (TRAVEL.as_secs_f32() * hz as f32).ceil() as i32);
+        }
+        // A slow restore must not consume the fade that starts on handoff.
+        let landed = flight.start + Duration::from_secs(1);
+        flight.landed = Some(landed);
+        assert!(flight.step_at(landed + Duration::from_millis(60)));
+        assert!(!flight.step_at(landed + Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn sidebar_progress_is_independent_of_scheduled_gaps_and_idle_time() {
+        let sample = |hz: u32| {
+            let mut rail = Rail::for_host(HWND::default(), rect(0, 0, 1920, 1080), 1.);
+            rail.tick = Instant::now() - Duration::from_secs(30);
+            rail.wake_sidebar();
+            let start = rail.tick;
+            assert_eq!(rail.sidebar_elapsed(start), 0.);
+            assert_eq!(rail.sidebar_deadline, start + SIDEBAR_SETTLE);
+            for i in 1..=hz / 5 {
+                let dt = rail.sidebar_elapsed(start + Duration::from_secs_f64(i as f64 / hz as f64));
+                rail.reveal.step(true, dt * 0.86, false);
+            }
+            let visible = rail.reveal.v;
+            assert!(visible > 0.8 && visible < 1.);
+            let dt = rail.sidebar_elapsed(start + Duration::from_secs(1));
+            assert!(!rail.reveal.step(true, dt * 0.86, false));
+            assert_eq!(rail.reveal.v, 1.);
+            visible
+        };
+        let reference = sample(120);
+        for hz in [5, 10, 15, 30, 60, 240] {
+            assert!((sample(hz) - reference).abs() < 0.0001, "rate {hz}");
+        }
+    }
+
+    #[test]
+    fn flight_handoff_deadlines_do_not_wait_for_low_fps() {
+        let mut flight = Flight::for_host(HWND::default());
+        let start = flight.start;
+        assert_eq!(flight.end(), start + TRAVEL);
+        assert!(flight.check_deadline(start).is_none());
+        flight.arrived = true;
+        flight.pending = Some((fake(1).id, false));
+        let (tx, pixels) = std::sync::mpsc::channel();
+        flight.handoff = Some(Handoff { start, pixels });
+        assert_eq!(flight.check_deadline(start), Some(start + RESTORE_POLL));
+        assert_eq!(flight.check_deadline(start + Duration::from_millis(38)), Some(start + HANDOFF_LIMIT));
+        drop(tx);
+        flight.handoff = None;
+        flight.pending = None;
+        flight.restoring = Some(start);
+        assert_eq!(flight.check_deadline(start + Duration::from_millis(179)), Some(start + RESTORE_LIMIT));
+        flight.restoring = None;
+        flight.landed = Some(start + Duration::from_secs(2));
+        assert_eq!(flight.end(), start + Duration::from_secs(2) + PREVIEW_HOLD + PREVIEW_FADE);
+        assert!(!flight.step_at(flight.end()));
+    }
+
+    #[test]
+    fn flight_requires_composition_before_restoring_selected_window() {
+        let mut rail = Rail::for_host(HWND::default(), rect(0,0,1920,1080), 1.);
+        let mut flight = Flight::for_host(HWND::default());
+        let pending = (fake(1).id, false);
+        flight.pending = Some(pending);
+        flight.priming = true;
+        rail.flight = Some(flight);
+        let mut frames = crate::frame_pacing::Frames::default();
+        frames.begin(Instant::now());
+        assert!(!rail.advance_flight(&mut frames));
+        assert!(frames.needs_composition());
+        let flight = rail.flight.as_mut().unwrap();
+        assert_eq!(flight.next_check, Some(flight.start + PRIME_HOLD));
+        flight.priming = false;
+        flight.next_check = None;
+        flight.start = Instant::now() - Duration::from_secs(1);
+        frames.begin(Instant::now());
+        assert!(rail.advance_flight(&mut frames));
+        let flight = rail.flight.as_ref().unwrap();
+        assert!(frames.needs_composition() && flight.arrived);
+        assert_eq!(flight.pending, Some(pending));
+    }
+
+    #[test]
+    fn idle_and_blocked_rails_do_not_keep_the_frame_loop_awake() {
+        let mut rail = Rail::for_host(HWND::default(), rect(0,0,1920,1080), 1.);
+        assert!(!rail.animating());
+        rail.open = true;
+        rail.drag = Some((fake(1).id, POINT::default()));
+        assert!(!rail.animating());
+        rail.sidebar_frame = true;
+        assert!(rail.animating());
+        rail.blocked = true;
+        assert!(!rail.animating());
+        rail.blocked = false;
+        rail.sidebar_frame = false;
+        let mut flight = Flight::for_host(HWND::default());
+        flight.start = Instant::now() - Duration::from_secs(1);
+        rail.flight = Some(flight);
+        assert!(rail.animating());
+        rail.motion_tick();
+        assert!(!rail.animating());
+        assert!(rail.flight.is_none());
+    }
+
+    #[test]
+    fn newer_foreground_cannot_be_overridden_by_a_pending_flight() {
+        let requested = fake(1).id;
+        let other = fake(2).id;
+        let pending = (requested, true);
+        assert_eq!(pending_after_foreground(pending, requested, true), Some(pending));
+        assert_eq!(pending_after_foreground(pending, other, true), None);
+        let background = pending_after_foreground(pending, other, false).unwrap();
+        assert_eq!(background, (requested, false));
+        assert_eq!(pending_after_foreground(background, requested, true), Some(background));
+        let reused = Id(requested.0, 42);
+        assert_eq!(pending_after_foreground(pending, reused, true), None);
+    }
     #[test]
     fn left_dock_inset_is_monitor_local(){
         let a=rect(-1920,0,1920,1080);

@@ -1,7 +1,7 @@
 //! Show Desktop: let Explorer own the actual minimize/restore set. Only
 //! compositor thumbnails move. Idle desktop state holds geometry, never pixels.
 use crate::{display, shell};
-use std::{cell::RefCell,time::Instant};
+use std::{cell::RefCell,time::{Duration, Instant}};
 use windows::core::w;
 use windows::Win32::{Foundation::{HWND,RECT,POINT},Graphics::Dwm::*,
     System::LibraryLoader::GetModuleHandleW,UI::WindowsAndMessaging::*};
@@ -52,10 +52,43 @@ impl Drop for Plane {
     fn drop(&mut self){ self.images.clear(); unsafe{let _=DestroyWindow(self.hwnd);} }
 }
 struct Flight {
-    planes:Vec<Plane>, pos:f32, outward:bool, last:Instant, began:Instant,
-    handoff:Option<Instant>, outgoing_start:bool, landed:bool, again:bool,
+    planes:Vec<Plane>, travel:SlideClock, began:Instant,
+    handoff:Option<Instant>, outgoing_start:bool, landed:bool, composed:bool, again:bool,
     input:Option<u32>,
 }
+
+/// 反向从实际提交的位置重新起算。各屏幕只采样同一时间线，不按消息次数推进。
+struct SlideClock {
+    from: f32,
+    displayed: f32,
+    outward: bool,
+    start: Instant,
+    end: Instant,
+}
+
+impl SlideClock {
+    fn new(from: f32, outward: bool, start: Instant) -> Self {
+        let duration = if outward { Duration::from_millis(365) } else { Duration::from_millis(345) };
+        let distance = if outward { 1. - from } else { from };
+        Self { from, displayed: from, outward, start, end: start + duration.mul_f32(distance) }
+    }
+
+    fn reverse(&mut self, now: Instant) {
+        *self = Self::new(self.displayed, !self.outward, now);
+    }
+
+    fn position(&self, now: Instant) -> f32 {
+        let goal = if self.outward { 1. } else { 0. };
+        if now >= self.end || self.end == self.start { return goal; }
+        let t = now.saturating_duration_since(self.start).as_secs_f32() / (self.end - self.start).as_secs_f32();
+        self.from + (goal - self.from) * t
+    }
+}
+
+const SELECT_DELAY: Duration = Duration::from_millis(120);
+const FADE_DELAY: Duration = Duration::from_millis(130);
+const HANDOFF_DURATION: Duration = Duration::from_millis(210);
+const EXPLORER_SETTLE: Duration = Duration::from_millis(470);
 thread_local! {
     static FRONT:std::cell::Cell<Option<Client>>=const{std::cell::Cell::new(None)};
     static FLIGHT:RefCell<Option<Flight>>=const{RefCell::new(None)};
@@ -268,9 +301,9 @@ pub fn toggle(){
     let mut old=FLIGHT.take();
     if let Some(f)=old.as_mut(){
         if f.handoff.is_none(){
-            f.outward=!f.outward;
+            f.travel.reverse(Instant::now());
             f.landed=false;
-            f.last=Instant::now();
+            f.composed=false;
             FLIGHT.set(old);
             return;
         }
@@ -313,23 +346,41 @@ pub fn toggle(){
     if !returning || direct {crate::system_desktop();}
     if direct && !returning {return;}
     let now=Instant::now();
-    FLIGHT.set(Some(Flight{planes,pos,outward:!returning,last:now,began:now,handoff:direct.then_some(now),
-        outgoing_start:!returning,landed:false,again:false,input:input_stamp()}));
+    FLIGHT.set(Some(Flight{planes,travel:SlideClock::new(pos,!returning,now),began:now,handoff:direct.then_some(now),
+        outgoing_start:!returning,landed:false,composed:false,again:false,input:input_stamp()}));
 }
-pub fn frame(interrupted:bool){
+
+/// 屏幕复制只能使用已经合成的终态。同步失败时保留实时缩略图完成交接。
+pub fn after_composition(composed: bool) {
+    if !composed { return; }
+    FLIGHT.with(|cell| {
+        if let Some(f) = cell.borrow_mut().as_mut().filter(|f| f.landed && f.handoff.is_none()) {
+            f.composed = true;
+        }
+    });
+}
+
+pub fn frame(interrupted:bool, frames: &mut crate::frame_pacing::Frames){
     let Some(mut f)=FLIGHT.take() else{return};
     let now=Instant::now();
     let desktop=crate::is_desktop(unsafe{GetForegroundWindow()});
     if let Some(at)=f.handoff {
-        let elapsed=now.duration_since(at).as_millis();
+        let elapsed=now.saturating_duration_since(at);
         if interrupted || f.again || f.input!=input_stamp(){FRONT.take();}
-        if elapsed>=120 && !desktop && elapsed<350 && FRONT.get().is_some_and(|c|!unsafe{IsIconic(c.hwnd)}.as_bool()){
+        if elapsed>=SELECT_DELAY && !desktop && elapsed<Duration::from_millis(350) && FRONT.get().is_some_and(|c|!unsafe{IsIconic(c.hwnd)}.as_bool()){
             restore_selection(f.input);
         }
-        if elapsed<210 {
-            if elapsed>=130 {
-                let a=((210-elapsed)*255/80) as u8;
-                for p in &f.planes {p.fade(a);}
+        if elapsed < HANDOFF_DURATION {
+            // 即便用户限制到 1 FPS，恢复选中窗口和撤掉遮罩也必须按时执行。
+            frames.wake_by(at + HANDOFF_DURATION);
+            if FRONT.get().is_some() {
+                frames.wake_by(if elapsed < SELECT_DELAY { at + SELECT_DELAY } else { now + Duration::from_millis(16) });
+            }
+            if elapsed < FADE_DELAY {
+                frames.wake_by(at + FADE_DELAY);
+            } else {
+                let a = ((HANDOFF_DURATION - elapsed).as_millis() * 255 / (HANDOFF_DURATION - FADE_DELAY).as_millis()) as u8;
+                for p in &f.planes { if frames.due(p.hwnd) { p.fade(a); } }
             }
             FLIGHT.set(Some(f));
         }else{
@@ -339,31 +390,86 @@ pub fn frame(interrupted:bool){
         }
         return;
     }
-    if interrupted || (!desktop && now.duration_since(f.began).as_millis()>300) {
+    let desktop_timeout = f.began + Duration::from_millis(300);
+    if interrupted || (!desktop && now >= desktop_timeout) {
         RETURN.take();
         FRONT.take();
         return;
     }
-    let dt=now.duration_since(f.last).as_secs_f32().min(0.045);
-    f.last=now;
-    f.pos=(f.pos+if f.outward {dt/0.365}else{-dt/0.345}).clamp(0.,1.);
-    for p in &f.planes {p.paint(f.pos);}
-    if f.outward && f.pos>=1. {return;}
-    if !f.outward && f.pos<=0. && desktop {
-        // Let DWM paint the endpoint. Explorer also coalesces back-to-back Win+D
-        // commands while it is still minimizing the previous set.
-        if !f.landed || (f.outgoing_start && now.duration_since(f.began).as_millis()<470) {
-            f.landed=true;
+    if !desktop { frames.wake_by(desktop_timeout); }
+    if !f.landed {
+        let finished = now >= f.travel.end;
+        let pos = f.travel.position(now);
+        for plane in &f.planes {
+            if frames.due_by(plane.hwnd, f.travel.end) || finished {
+                plane.paint(pos);
+                f.travel.displayed = pos;
+            }
+        }
+        if finished {
+            if f.travel.outward { return; }
+            f.landed = true;
+            frames.require_composition();
+            frames.wake_by(now);
+        }
+    } else if desktop {
+        // Explorer 会合并过近的两次 Win+D。短距离折返仍需等最初的最小化稳定。
+        if f.outgoing_start && now < f.began + EXPLORER_SETTLE {
+            frames.wake_by(f.began + EXPLORER_SETTLE);
             FLIGHT.set(Some(f));
             return;
         }
-
-        for plane in &mut f.planes {plane.bridge();}
+        if f.composed {
+            for plane in &mut f.planes {plane.bridge();}
+        }
         crate::system_desktop();
         f.input=input_stamp();
-        f.handoff=Some(Instant::now());
+        let at = Instant::now();
+        f.handoff=Some(at);
+        frames.wake_by(at + SELECT_DELAY);
     }
     FLIGHT.set(Some(f));
+}
+
+#[test]
+fn desktop_travel_deadlines_survive_long_frames_and_reversals() {
+    let start = Instant::now();
+    let mut travel = SlideClock::new(0., true, start);
+    assert_eq!(travel.end, start + Duration::from_millis(365));
+    assert_eq!(travel.position(start), 0.);
+    let at = start + Duration::from_millis(200);
+    travel.displayed = travel.position(at);
+    let shown = travel.displayed;
+    assert!((shown - 200. / 365.).abs() < 0.0001);
+    assert_eq!(travel.position(start + Duration::from_secs(1)), 1.);
+    let reverse = at + Duration::from_millis(50);
+    travel.reverse(reverse);
+    assert_eq!(travel.position(reverse), shown);
+    assert_eq!(travel.end, reverse + Duration::from_millis(345).mul_f32(shown));
+    assert_eq!(travel.position(travel.end), 0.);
+    travel.displayed = 0.;
+    travel.reverse(travel.end);
+    assert_eq!(travel.position(travel.start), 0.);
+    assert_eq!(travel.position(travel.end), 1.);
+}
+
+#[test]
+fn desktop_handoff_only_copies_a_confirmed_endpoint() {
+    let now = Instant::now();
+    let flight = Flight {
+        planes: Vec::new(), travel: SlideClock::new(1., false, now), began: now,
+        handoff: None, outgoing_start: false, landed: false, composed: false, again: false, input: None,
+    };
+    assert!(FLIGHT.replace(Some(flight)).is_none());
+    after_composition(true);
+    let mut f = FLIGHT.take().unwrap();
+    assert!(!f.composed);
+    f.landed = true;
+    FLIGHT.set(Some(f));
+    after_composition(false);
+    assert!(!FLIGHT.with(|cell| cell.borrow().as_ref().unwrap().composed));
+    after_composition(true);
+    assert!(FLIGHT.take().unwrap().composed);
 }
 
 #[test]

@@ -204,7 +204,14 @@ pub fn dock_song(generation: &mut u64, current: &mut Option<Media>) {
 }
 
 type MusicSession=windows::Media::Control::GlobalSystemMediaTransportControlsSession;
+#[cfg(test)]
 fn read_media(s:&MusicSession,prev: Option<&Media>, retry_art: bool) -> Option<Media> {
+    read_media_item(s,prev,retry_art,None).map(|(song,_)|song)
+}
+
+// Read the album and track from the same Windows snapshot as the title. A separate async read can
+// complete after a track change and incorrectly associate the old cover or seek command with a new song.
+fn read_media_item(s:&MusicSession,prev:Option<&Media>,retry_art:bool,previous:Option<&island::Details>)->Option<(Media,island::Details)>{
     use windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus as Playback;
     use windows::Storage::Streams::DataReader;
     let source=s.SourceAppUserModelId().ok()?.to_string();
@@ -214,6 +221,13 @@ fn read_media(s:&MusicSession,prev: Option<&Media>, retry_art: bool) -> Option<M
         return None;
     }
     let mut artist = p.Artist().map(|a| a.to_string()).unwrap_or_default();
+    let details=island::Details {
+        has_artist: !artist.trim().is_empty(),
+        album:p.AlbumTitle().map(|s|s.to_string()).unwrap_or_default(),
+        number:p.TrackNumber().unwrap_or_default(),
+        subtitle:p.Subtitle().map(|s|s.to_string()).unwrap_or_default(),
+    };
+    let prev=prev.filter(|_|previous.is_none_or(|old|old==&details));
     if artist.trim().is_empty(){
         if let Some(old)=prev.filter(|m|m.source==source && m.title==title){artist=old.artist.clone();}
     }
@@ -246,7 +260,7 @@ fn read_media(s:&MusicSession,prev: Option<&Media>, retry_art: bool) -> Option<M
             crate::gfx::image_bytes(&buf, 256).map(Arc::new)
         })(),
     };
-    Some(Media { source, title, artist, playing, art, liked:None, buttons })
+    Some((Media { source, title, artist, playing, art, liked:None, buttons },details))
 }
 
 #[cfg(test)]
@@ -266,6 +280,7 @@ fn same(a: &Option<Media>, b: &Option<Media>) -> bool {
 }
 
 mod likes;
+pub(crate) mod island;
 
 // Notify the existing worker, never touch the database on a WinRT callback.
 struct Watch(MusicSession,windows::Foundation::EventRegistrationToken,Option<windows::Foundation::EventRegistrationToken>);
@@ -411,12 +426,16 @@ fn media_gap_expires_and_resets(){
 
 fn media_worker() {
     com();
+    let mut island_player=island::Reader::default();
+    let mut last_details=None;
     let mut gap:Option<Instant>=None;
     let mut missing=0u8;
     let mut reader=likes::Reader::default();
     let mut watch:Option<Watch>=None;
     loop {
         let wanted=MEDIA_WANT.load(Ordering::Relaxed);
+        let island_active=island::wanted();
+        let mut shared=None;
         let dock=!MEDIA_DOCKS.lock().unwrap().is_empty();
         let cc=CC_WANT.swap(false,Ordering::Relaxed);
         let mut retry=false;
@@ -425,10 +444,13 @@ fn media_worker() {
             let fallback=prev.is_none() || gap.is_some_and(|t|t.elapsed()>=Duration::from_millis(3200));
             let mut session=None;
             let mut now=None;
+            let mut details=None;
             for candidate in crate::music::candidates(fallback) {
-                if let Some(track)=read_media(&candidate,prev.as_ref(),missing==1 || missing==3) {
+                let previous=prev.as_ref().filter(|_|watch.as_ref().is_none_or(|w|w.0==candidate));
+                if let Some((track,meta))=read_media_item(&candidate,previous,missing==1 || missing==3,last_details.as_ref()) {
                     session=Some(candidate);
                     now=Some(track);
+                    details=Some(meta);
                     break;
                 }
             }
@@ -436,6 +458,12 @@ fn media_worker() {
             if retry && cc {CC_WANT.store(true,Ordering::Relaxed);}
             if !retry {
                 update_clock(session.as_ref(),now.as_ref());
+                let detail_change=details!=last_details;
+                if island_active {
+                    shared=session.as_ref().zip(now.as_ref()).zip(details.as_ref())
+                        .map(|((s,m),d)|(s.clone(),m.clone(),d.clone()));
+                }
+                last_details=details;
                 if let Some(m)=now.as_mut(){
                     crate::music::confirmed(&m.source);
                     if let Some(s)=&session {
@@ -447,24 +475,26 @@ fn media_worker() {
                 missing=if now.as_ref().is_some_and(|m|m.art.is_none()){
                     if same(&prev,&now){missing.saturating_add(1)}else{1}
                 }else{0};
-                if !same(&prev,&now) {
+                if detail_change || !same(&prev,&now) {
                     *DOCK_MEDIA.lock().unwrap()=now.clone();
                     DOCK_GEN.fetch_add(1,Ordering::Release);
                     for &id in MEDIA_DOCKS.lock().unwrap().iter() {
                         unsafe {let _=PostMessageW(HWND(id as *mut _),WM_WIDGET_DATA,WPARAM(0),LPARAM(0));}
                     }
                 }
-                if wanted && !same(&MEDIA.lock().unwrap(),&now) {
+                if wanted && (detail_change || !same(&MEDIA.lock().unwrap(),&now)) {
                     *MEDIA.lock().unwrap()=now;
                     MEDIA_GEN.fetch_add(1,Ordering::Release);
                     notify();
                 }
             }
         }else{watch=None;missing=0;gap=None;}
+        // 灵动岛独立订阅。在全屏保留顶栏时仍可更新，不去改变小组件和 Dock 的暂停策略。
+        retry |= island_player.sample(shared.as_ref());
         // With both subscriptions live we only need a slow safety poll during
         // genuine inactivity. Song, play/pause and heart events signal immediately.
         let observed=watch.as_ref().is_some_and(|w|w.2.is_some()) && !wanted && missing==0;
-        let mut delay=if dock||wanted||cc {2}else{30};
+        let mut delay=if dock||wanted||cc||island_active {2}else{30};
         if observed {
             use windows::Win32::UI::Input::KeyboardAndMouse::{LASTINPUTINFO,GetLastInputInfo};
             let mut input=LASTINPUTINFO{cbSize:std::mem::size_of::<LASTINPUTINFO>() as u32,..Default::default()};
