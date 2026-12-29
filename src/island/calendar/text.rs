@@ -104,14 +104,24 @@ pub(crate) fn translation(s: &str, lang: Lang) -> Option<&'static str> {
         "No matching time zone" => ("未找到匹配的时区", "Zona waktu tidak ditemukan"),
         "Off work in" => ("距离下班", "Pulang dalam"),
         "Off-work countdown" => ("下班倒计时", "Hitung mundur pulang"),
-        "Only a city you enter is sent to Open-Meteo." => (
-            "仅向 Open-Meteo 提交手动指定的城市信息。",
-            "Hanya kota yang Anda pilih dikirim ke Open-Meteo.",
+        "Choose a city or use your location for Open-Meteo." => (
+            "可选择城市或使用当前位置查询 Open-Meteo 天气。",
+            "Pilih kota atau gunakan lokasi Anda untuk Open-Meteo.",
+        ),
+        "Use current location" => ("使用当前位置", "Gunakan lokasi saat ini"),
+        "Send rounded coordinates to Open-Meteo" => (
+            "向 Open-Meteo 发送保留两位小数的坐标",
+            "Kirim koordinat yang dibulatkan ke Open-Meteo",
+        ),
+        "Stop using location" => ("停止定位", "Hentikan lokasi"),
+        "Enable Windows location or enter a city." => (
+            "请开启 Windows 定位或手动输入城市。",
+            "Aktifkan lokasi Windows atau masukkan kota.",
         ),
         "Optional estimate" => ("可选估算", "Perkiraan opsional"),
         "Paris" => ("巴黎", "Paris"),
         "Payday of the month" => ("每月发薪日", "Tanggal gajian bulanan"),
-        "Precipitation" => ("降水量", "Curah hujan"),
+        "Precipitation amount" => ("降水量", "Curah hujan"),
         "Previous" => ("上一页", "Sebelumnya"),
         "Previous month" => ("上个月", "Bulan lalu"),
         "Previous working day" => ("提前至上个工作日", "Hari kerja sebelumnya"),

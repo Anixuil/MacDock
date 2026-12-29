@@ -80,7 +80,7 @@ impl Material {
         self.glass
             .retarget(amount(data.glass && !data.contrast), duration, false, at);
         self.alert.retarget(
-            amount(data.primary.as_ref().is_some_and(|a| a.priority >= 80)),
+            amount(data.notice_status().or(data.primary.as_ref()).is_some_and(|a| a.priority >= 80)),
             duration,
             false,
             at,

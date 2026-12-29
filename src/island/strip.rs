@@ -19,35 +19,55 @@ use surface::Material;
 const BAR: f32 = 30.;
 const HEIGHT: f32 = 24.;
 const HANDLE: f32 = 46.;
-const IDLE: f32 = 106.;
 const HANDLE_HIT: f32 = 86.;
+// 悬停展开后至少覆盖原有热区，防止鼠标静止在短线边缘时反复开合。
+const IDLE: f32 = HANDLE_HIT;
 const ICON: f32 = 28.;
 const CLEARANCE: f32 = 6.;
 const EASE_MS: f32 = 230.;
 
-/// 主循环提交的顶栏信息。只传格式化后的本地时间和已经确认的异常状态。
+/// 主循环提交顶栏可见的系统状态和消息快照。展开与收起由面板、指针和焦点共同决定。
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Compact {
-    pub clock: String,
-    pub expanded: bool,
     pub offline: bool,
     pub low_battery: bool,
+    /// 当前地点的天气快照。只有已配置但尚未取得数据时才显示温度占位。
+    pub weather: Option<super::api::WeatherNow>,
+    pub weather_pending: bool,
     pub preview: Option<Preview>,
+    /// 未读提醒仍占据主体时，审批、录屏等活动可以单独在右侧响应点击。
+    pub status: Option<Activity>,
+    /// 面板已打开时，区分“进入通知列表”和“收起当前列表”的读屏语义。
+    pub notifications_open: bool,
 }
 
-/// 正文只从当前获准的活动标题取得。数量为零代表来源没有提供可信计数。
+/// 正文只从当前获准的活动标题取得。应用闪烁只表示还有提醒，不累加到确切条数。
 #[derive(Clone, Debug)]
 pub(crate) struct Preview {
     pub id: u64,
     pub icon: Option<Arc<Pixmap>>,
     pub count: u32,
+    pub unknown: bool,
     pub icon_only: bool,
+}
+
+impl Preview {
+    /// 混合来源以已知条数为下限。没有确切条数时由绘制层显示提示点。
+    pub(crate) fn count_label(&self) -> Option<String> {
+        match self.count {
+            0 => None,
+            100.. => Some("99+".into()),
+            n if self.unknown => Some(format!("{n}+")),
+            n => Some(n.to_string()),
+        }
+    }
 }
 
 impl PartialEq for Preview {
     fn eq(&self, other: &Self) -> bool {
         self.id == other.id
             && self.count == other.count
+            && self.unknown == other.unknown
             && self.icon_only == other.icon_only
             && match (&self.icon, &other.icon) {
                 (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -61,39 +81,24 @@ impl PartialEq for Preview {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Part {
     Body,
+    Status,
     Tools,
     Dismiss,
     Playback,
 }
 
-/// 末端按钮从右向左排布。主体包含活动和时钟，压下时仅缩放外轮廓。
+/// 末端按钮从右向左排布，压下时仅缩放外轮廓，不缩小命中区域。
 #[derive(Clone, Copy, Default)]
 struct Controls {
     end: Option<Part>,
     playback: bool,
+    /// 相对于左边缘的分界线。只在当前帧确实能显示活动标题时发布。
+    status_offset: Option<f32>,
 }
 
 impl Controls {
     const END: f32 = 30.;
     const PLAY: f32 = 26.;
-
-    fn for_frame(data: &Summary, width: f32, height: f32, clock: f32) -> Self {
-        if height < 20. || width < 84. || width < clock + Self::END + 12. {
-            return Self::default();
-        }
-        let preview = data.compact.preview.is_some();
-        // 关闭按钮和消息来源必须同时可见。按压时轮廓还会向内收缩约 3 DIP。
-        if preview && width < clock + Self::END + layout::LABEL_X + 9. {
-            return Self::default();
-        }
-        Self {
-            end: Some(if preview { Part::Dismiss } else { Part::Tools }),
-            playback: !preview
-                && data.primary.as_ref().is_some_and(|a| a.page == Page::Music)
-                && width >= clock + Self::END + Self::PLAY + layout::LABEL_X + 8.
-                && width >= 132.,
-        }
-    }
 
     fn width(self) -> f32 {
         match (self.end, self.playback) {
@@ -124,6 +129,16 @@ pub struct Summary {
     pub width_limit: f32,
     pub rest: u8,
     pub tint: [u8; 3],
+}
+
+impl Summary {
+    /// 右侧活动只与通知共存。邮件和媒体继续使用各自原有的按钮及标题布局。
+    fn notice_status(&self) -> Option<&Activity> {
+        self.compact.status.as_ref().filter(|_| {
+            self.compact.preview.is_some()
+                && self.primary.as_ref().is_some_and(|a| a.page == Page::Notifications)
+        })
+    }
 }
 
 impl PartialEq for Summary {
@@ -197,6 +212,11 @@ impl Space {
 
     /// 先缩短文案，再仅留图标，最后才向一侧让位。没有空间时不留下透明点击区。
     pub fn place(self, desired: f32, compact: f32) -> Option<Span> {
+        self.place_with_fallback(desired, compact, ICON)
+    }
+
+    /// 居中宽度不足时，通知仍可利用较宽一侧的空隙，同时保住图标和数字。
+    fn place_with_fallback(self, desired: f32, compact: f32, fallback: f32) -> Option<Span> {
         let center = self.screen * 0.5;
         let room = 2. * ((center - self.left).min(self.right - center) - CLEARANCE);
         let width = if desired <= room {
@@ -204,7 +224,7 @@ impl Space {
         } else if compact <= room {
             room
         } else {
-            ICON
+            fallback
         };
         self.fit(Span { center, width })
     }
@@ -410,7 +430,7 @@ impl Strip {
 
     pub fn label(&self) -> Option<&str> {
         let data = self.data.as_ref()?;
-        if data.compact.preview.as_ref().is_some_and(|p| p.icon_only) {
+        if self.hide_preview_title(data) {
             return None;
         }
         let item = data.primary.as_ref()?;
@@ -419,6 +439,16 @@ impl Strip {
         } else {
             Some(&item.title)
         }
+    }
+
+    /// 常驻通知仅在指针或键盘进入后附加来源和总数。邮件沿用自己的隐私设置。
+    fn hide_preview_title(&self, data: &Summary) -> bool {
+        if data.notice_status().is_some() {
+            return true;
+        }
+        data.compact.preview.as_ref().is_some_and(|p| p.icon_only)
+            && !(data.primary.as_ref().is_some_and(|a| a.page == Page::Notifications)
+                && (self.hovered || self.focused.is_some()))
     }
 
     fn hit_span(&self) -> Option<Span> {
@@ -455,7 +485,14 @@ impl Strip {
             .controls
             .playback
             .then(|| split(Part::Playback, self.controls.width()));
-        [Some((Part::Body, body)), play, end]
+        let status = self.controls.status_offset.map(|offset| {
+            // 按下时只收紧可见轮廓。分界线始终以未按下的按钮边界计算，避免抬起时串到另一侧。
+            let left = (body.left + (offset * self.dpi).round() as i32).min(body.right);
+            let bounds = RECT { left, ..body };
+            body.right = left;
+            (Part::Status, bounds)
+        });
+        [Some((Part::Body, body)), status, play, end]
             .into_iter()
             .flatten()
             .filter(|(_, r)| r.right > r.left)
@@ -553,12 +590,11 @@ impl Strip {
         self.reduced = reduce || data.reduce_motion || data.contrast;
         let instant = reset || self.reduced;
         let idle = data.primary.is_none();
+        let engaged = self.hovered || self.focused.is_some();
         let resting = idle
-            && !self.hovered
-            && self.focused.is_none()
+            && !engaged
             && !data.open
             && data.rest != 1
-            && !data.compact.expanded
             && !data.compact.offline
             && !data.compact.low_battery
             && data.unread == 0
@@ -568,20 +604,42 @@ impl Strip {
             px: (12.4 * dpi).round().max(1.) as i32,
             weight: 550,
         };
-        let title = data
-            .primary
-            .as_ref()
-            .filter(|_| !data.compact.preview.as_ref().is_some_and(|p| p.icon_only))
-            .map(|a| clean_title(&a.title))
-            .unwrap_or_default();
-        self.content.measure(data, dpi, at, instant);
+        // 同行时唯一允许绘制的文字是活动标题，悬停和键盘聚焦也不能带出通知正文。
+        let title = if let Some(status) = data.notice_status() {
+            clean_title(status.title.trim())
+        } else {
+            data.primary
+                .as_ref()
+                .filter(|_| !self.hide_preview_title(data))
+                .map(|a| clean_title(&a.title))
+                .unwrap_or_default()
+        };
+        self.content.measure(data, dpi, dark_text, engaged, at, instant);
         let desired = if resting {
             HANDLE
         } else {
             self.content.preferred_width(data, &title, font, dpi)
         };
-        // 窄顶栏优先保住时钟。只有连时间都放不下，才退到原来的单图标。
-        let Some(target) = space.place(desired, if resting { HANDLE } else { 56. }) else {
+        let slot = if let Some(minimum) = self.content.notice_width() {
+            let paired = minimum + layout::STATUS_MIN;
+            if data.notice_status().is_some() && !title.is_empty() {
+                // 放不下可辨认的活动标题时，不留一块可点击的空白。
+                if space.right - space.left - 2. * CLEARANCE < paired {
+                    space.place_with_fallback(minimum, minimum, minimum)
+                } else {
+                    space.place_with_fallback(desired, paired, paired)
+                }
+            } else {
+                space.place_with_fallback(desired, minimum, minimum)
+            }
+        } else if let Some(compact) = self.content.weather_width().filter(|_| !resting) {
+            // 描述只在居中区域能完整容纳时展示，不为一段省略文字挤占两侧菜单。
+            let compact = compact.min(desired);
+            space.place_with_fallback(desired, desired, compact)
+        } else {
+            space.place(desired, if resting { HANDLE } else { 56. })
+        };
+        let Some(target) = slot else {
             self.hide();
             return;
         };
@@ -662,7 +720,7 @@ impl Strip {
             .interact(self.hovered, self.pressed, at, self.reduced);
         let frame = Frame::new(span, height, self.material.pressure(at));
         self.frame = Some(frame);
-        self.controls = self.content.controls(self.data.as_ref()?, span.width, height);
+        self.controls = self.content.controls(span.width, height);
         self.content.advance(at);
         self.transitioning = moving || self.material.running(at) || self.content.running();
         self.sampled = Some(at);

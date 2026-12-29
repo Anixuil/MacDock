@@ -45,6 +45,8 @@ pub enum Page {
     Storage,
     Focus,
     Topmost,
+    /// 无未读时从顶栏直达的实况页，完整天气和世界时钟仍从工具页进入。
+    CurrentWeather,
 }
 
 /// 每次调用时重新借用主线程状态。HWND 只在本次打开期间有效，跨线程仅保留 host 作唤醒。
@@ -104,6 +106,7 @@ pub enum Row {
     },
     Buttons(Vec<(u32, String)>),
     NowPlaying(Box<TrackCard>),
+    Weather(Box<WeatherCard>),
     /// 过去 24 小时的实测电量。每项为距今分钟数、百分比、是否接入电源，按时间正序。
     BatteryHistory(Vec<(u16, u8, bool)>),
     Progress {
@@ -122,6 +125,41 @@ pub enum Row {
         image: std::sync::Arc<tiny_skia::Pixmap>,
         height: f32,
     },
+}
+
+/// 顶栏只需要当前地点的气象实况，不携带定位坐标或城市名称。
+#[derive(Clone, Debug, PartialEq)]
+pub struct WeatherNow {
+    pub temperature: f64,
+    pub code: Option<u32>,
+    pub is_day: bool,
+    pub condition: String,
+    pub stale: bool,
+}
+
+impl WeatherNow {
+    /// 统一实况卡、顶栏和读屏的摄氏温标，零度附近不显示负零。
+    pub fn temperature_label(&self) -> String {
+        if self.temperature.is_finite() {
+            format!("{}°C", self.temperature.round() as i32)
+        } else {
+            "—°C".into()
+        }
+    }
+}
+
+/// 当前天气面板使用同一次观测和当天的预报，缺测项不以 0 代替。
+#[derive(Clone, Debug, PartialEq)]
+pub struct WeatherCard {
+    pub now: WeatherNow,
+    pub place: String,
+    pub checked: String,
+    pub feels: String,
+    pub humidity: String,
+    pub wind: String,
+    pub precipitation: String,
+    pub high: Option<f64>,
+    pub low: Option<f64>,
 }
 
 /// 由播放器提供可用操作。暂停、切歌和拖动都带有刚刚展示的曲目代次。

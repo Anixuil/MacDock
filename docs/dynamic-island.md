@@ -2,13 +2,13 @@
 
 [简体中文](dynamic-island.zh-CN.md) · [Verification](dynamic-island-validation.md) · [Back to the README](../README.md)
 
-Find the short line in the middle of the menu bar. Hover over it to reveal the capsule. When idle, click the capsule to expand it in place and see the time and **···**. Select **···** to open the tools list. Music and alerts appear on the same line as the clock.
+Click the island in the middle of the menu bar to see **all unread notifications**. When it’s idle, hover to check the temperature or click the short line or weather icon to open the **Current weather** card. If you haven’t set up weather yet, the panel shows how to enable it and choose a location.
+
+Click outside the panel to collapse it. The app icon and unread count stay visible until you handle the notifications. Clicking the island no longer pins the clock. Select **···** to open the tools list.
 
 Icons appear when the computer disconnects from the network or its battery runs low. They disappear when the condition clears. An unknown or limited connection does not trigger a disconnect warning. The battery icon follows your reminder settings and threshold in **Devices**. It stays hidden on external power or when there is no battery.
 
-![Menu bar clock with the tools list open](island-preview/menu-and-island.png)
-
-[Silent 10.8-second demo](island-preview/capsule-demo.gif) · [Still images of each state](island-preview/capsule-states.png) · [Idle capsule](island-preview/idle.png) · [Tools list](island-preview/all-tools.png)
+![Unread notifications and current weather using sample data in dark mode at 150% display scaling](island-preview/unread-weather.png)
 
 ## First setup
 
@@ -17,6 +17,22 @@ Icons appear when the computer disconnects from the network or its battery runs 
 3. Play a song in an app that supports Windows media controls. Use the playback button in the capsule to pause or resume. Click the track title to open the player. Turn on **Keep paused media visible** if you want the track to stay in the capsule while paused.
 
 Choose **Skip** to discard changes made in the wizard and keep your previous settings. On first setup, skipping leaves the island off and dismisses the startup prompt. To return later, choose **Island settings → Run setup again**. Existing connections stay active while you repeat setup. The new choices take effect when you finish.
+
+## Check the weather on the island
+
+1. In **Island settings → Appearance → When idle**, select **Line**.
+2. In **Island settings → Features and access**, turn on **Online weather**.
+3. Open **··· → World clock and weather**. Choose **Use current location** or enter a city, then turn on **Show weather on the island**.
+
+Hover over the line or move keyboard focus to the island to see the weather icon and temperature. The capsule also shows the conditions when there’s room. The icon reflects day or night at the selected location.
+
+Move the pointer or keyboard focus away to return the idle capsule to a line. Unread notifications take priority over weather.
+
+[Weather capsules with sample data at 200% scaling](island-preview/weather-strip.png) · [Day, night, rain and snow cards with sample data at 125% scaling](island-preview/weather-panels.png)
+
+Click the capsule to see the location, current temperature, today’s high and low, feels-like temperature, humidity, wind speed and precipitation. Choose **Forecast and settings** for the 15-day forecast, location settings and world clocks.
+
+Once you’ve selected a location, the capsule displays `--°C` until a reading is available. If a refresh fails, the card shows the last reading for that location with a note that it’s from an earlier update. Select **Retry** to check again.
 
 ## Open and organize tools
 
@@ -28,19 +44,21 @@ Select the magnifying glass in the tools list or in Island settings, or press `C
 
 | Action | Result |
 | --- | --- |
-| Click the idle capsule | Show the clock and **···** in the menu bar. |
-| Click an activity | Open its details. Live approvals take priority. Clicking a new message opens its source. |
+| Click the notification icon or preview | Open all unread notifications, regardless of your last filter, search or app group. Opening the list keeps them unread. |
+| Click the idle island | Show the current weather or weather setup. |
+| Click an activity | Open its details. Live approvals take priority. A mail alert opens the message in **Mail**. |
 | Select **···** | Open the tools list. Press `Esc` to close it. |
 | Right-click the capsule | Open Island settings. **Appearance** controls the idle state, width, colors, panel material, motion and tool order. |
 | Scroll on the capsule | Cycle through tools. |
 | Press `Tab`, `Shift+Tab` or the arrow keys in the panel | Move between controls. Use `Enter` or Space to activate the focused control. |
 | Press `Shift` and an arrow key with a tool focused in the list | Left and Right move it one position. Up and Down move it to the same column in the adjacent row, when that position exists. |
 | Press `Enter` in a text field | Save a single line. Use `Ctrl+Enter` for multiline text and `Esc` to cancel editing. |
-| Press `Esc` or click outside | `Esc` first backs out of a tool’s details, filters or settings, then goes back one page. At the top level it closes the panel. The main panel closes when it loses focus. A separate window can stay open. |
+| Click outside | Collapse the main panel. Unread reminders stay visible. By default, the idle island returns to a short line. A separate window can stay open. |
+| Press `Esc` | Back out of a tool’s details, filters or settings, then go back one page. At the top level, close the panel. |
 
 Assign shortcuts in **Island settings → Keyboard shortcuts**. Leave a field empty to remove its binding. If a combination is taken, try another. Before choosing **Hidden** for the idle state, consider assigning a shortcut to **Open tools**.
 
-While music plays, the capsule shows the track title or synced lyrics. Running tasks in Codex and other AI tools stay in the session list. A message or an enabled alert for a session awaiting input or finishing a task can briefly replace the music. Playback details return when the alert expires. If an activity opens a tool directly, select **···** near the top right of the panel to see the other tools.
+While music plays, the capsule shows the track title or synced lyrics. Unread notifications can take the place of the track until you handle them. Running tasks in Codex and other AI tools stay in the session list. If enabled, an alert for a session awaiting input or finishing a task can also briefly replace the track. If an activity opens a tool directly, select **···** near the top right of the panel to see the other tools.
 
 Under **Island settings → Appearance → Panel behavior**, you can turn off wheel switching, enable **Open tools first when clicking an activity**, or close the tools list and player five seconds after the pointer leaves. Automatic collapse leaves approvals, setup and separate windows alone. Turning off playback controls releases transport shortcuts and keeps the saved key combinations.
 
@@ -85,7 +103,21 @@ Turn on **Read local AI sessions** under **Features and access**. By default, Wi
 
 ## Notifications and mail
 
-New notifications and mail appear briefly in the capsule. The current app keeps keyboard focus. When the alert ends, the clock or previous activity returns. A small dot pulses until all unread messages have been read. With reduced motion, the dot stays steady. Windows notification banners still follow your system settings.
+The icon identifies the app that sent the **latest unread notification**. The number covers **all apps** in the island’s unread list. When you handle the latest item, the icon switches to the next most recent unread source. The current app keeps keyboard focus when a notification arrives. Windows banners follow your system settings.
+
+If a notification arrives while you’re checking the weather, click its icon to open the unread list. When an approval or recording appears alongside an unread icon, click the icon for notifications or the activity title for its controls. The icon and count take priority when space is tight.
+
+| Unread notifications | What stays in the menu bar |
+| --- | --- |
+| Two from QQ, followed by one from WeChat | WeChat icon and `3` |
+| Two from QQ, followed by a WeChat taskbar flash with no known count | WeChat icon and `2+` |
+| Only a WeChat taskbar flash | WeChat icon and a dot |
+
+**Click a notification in the list** to view it. The island marks only that item as seen. Opening a group leaves its notifications unread. Choosing **Open app** from the item keeps the app’s other reminders intact, even if the window comes to the foreground.
+
+WinDock can restore a minimized window or recall WeChat from the tray. If several WeChat accounts match, choose the intended one in the tray. Opening a particular conversation depends on the app.
+
+**Open or switch to the app yourself** to clear that app’s existing reminders in the island. WinDock keeps reminders from other apps, new arrivals and items it can’t reliably match to the active app or account. These changes affect only the island. Windows Notification Center and the original app manage their own read status.
 
 Choose [Notifications → Settings → Capsule preview](island-preview/capsule-settings.png) to set one mode for both notifications and mail. The change takes effect immediately and persists across restarts. Content permissions, app rules and history settings stay unchanged.
 
@@ -101,17 +133,16 @@ A hidden or auto-hidden Dock stays out of the way. If the Dock is visible and **
 
 Under **Notifications → Settings**, select QQ, Telegram and other apps. **App rules** lists apps after they send a Windows notification. Set keywords and sounds there. Keyword filters require **Show message previews**. **Save notification history** controls local retention separately.
 
-**WeChat, DingTalk, Feishu and WeCom** have separate activity alerts. A taskbar flash identifies the app but does not add to the message count. For sender and message previews, turn on **Show message previews** in **Features and access** and enable **Receive notifications** for that app under **Notifications → Settings → App rules**. The capsule can show only the title and text the app sends to Windows. Some portable installations lack the [app declaration or permission required by the Windows listener](https://learn.microsoft.com/en-us/windows/apps/develop/notifications/app-notifications/notification-listener). Separate activity alerts can still work.
+**WeChat, DingTalk, Feishu and WeCom** have separate activity alerts. A taskbar flash identifies the app. Repeated flashes don’t tell WinDock the number of messages. For sender and message previews, turn on **Show message previews** in **Features and access** and enable **Receive notifications** for that app under **Notifications → Settings → App rules**. The capsule can show only the title and text the app sends to Windows. Some portable installations lack the [app declaration or permission required by the Windows listener](https://learn.microsoft.com/en-us/windows/apps/develop/notifications/app-notifications/notification-listener). Separate activity alerts can still work.
 
-- **Hover** to pause the timer and keep the current message in place. Move away to resume or see the latest arrival. Notifications appear for five seconds by default. Choose **Notifications → Settings → Preview duration** to set a duration from 3 to 30 seconds. Mail previews last five seconds. Alerts that time out retain their unread status.
-- **Click the message in the capsule** to open the source window directly, including a minimized window. WinDock can also restore WeChat from the tray. If several accounts match, choose the intended one in the tray. Opening a particular conversation depends on the app.
-- **Click ×** to dismiss that alert. In **Notifications**, **Dismiss all** applies to the current filter, search and app group, including matching items in collapsed groups. For example, open the WeChat group first to dismiss only its alerts. Dismissing leaves saved history, Windows notifications, Dock badges and the original app’s unread status unchanged.
+- **Preview duration** controls only how long a notification summary can appear. The default is five seconds. Choose **Notifications → Settings → Preview duration** to set it from 3 to 30 seconds. Hover to pause the timer. Moving away resumes it. When the preview ends, the unread icon and count or dot remain.
+- **Dismiss all** in **Notifications** applies to the current filter, search and app group, including matching items in collapsed groups. For example, open the WeChat group first to dismiss only its alerts. Dismissing leaves saved history, Windows notifications, Dock badges and the original app’s unread status unchanged. Notification previews have no **×** button.
 
-With Telegram and message previews enabled, **Open public chat** appears when the original notification title is exactly a public `@username`. Review the username first. After confirmation, WinDock checks the notification and permission again before requesting the [Telegram public username link](https://core.telegram.org/api/links#public-username-links). Only that local item is marked seen when Windows accepts the request. Otherwise use **Open app**. WinDock never infers a conversation from the message body.
+Opening a Telegram notification marks just that item as seen in the island. With message previews enabled, **Open public chat** appears when the original notification title is exactly a public `@username`. Review the username first. After confirmation, WinDock checks the notification and permission again before requesting the [Telegram public username link](https://core.telegram.org/api/links#public-username-links). Otherwise use **Open app**. WinDock never infers a conversation from the message body.
 
 **Mail** requires IMAP and an app authorization code from your provider. Enable email accounts, then open **Mail → Add account**. You can connect up to five accounts. Incoming mail defaults to IMAP over TLS on port 993. Outgoing mail uses SMTP over TLS on port 465. Providers that require a web-only sign-in may be incompatible.
 
-Turn on **Preview sender and subject** on the mail accounts page to allow these details in the capsule. Click a mail alert to open that message in **Mail**. Dismissing the alert or opening the message leaves its read status unchanged. You choose when to save an attachment, load a remote image, mark mail read or send a message. Loading a remote image contacts the image server.
+Turn on **Preview sender and subject** on the mail accounts page to allow these details in the capsule. Mail previews last five seconds. Click a mail alert to open that message in **Mail** or click **×** to dismiss the alert. Either action leaves the message’s read status unchanged. You choose when to save an attachment, load a remote image, mark mail read or send a message. Loading a remote image contacts the image server.
 
 You can write and reply in plain text. Choose **Review and send** to check the recipients, CC, subject and each page of the body. Sending requires **Send entire message** and confirmation. Use webmail to forward mail, send attachments or download attachments over 25 MiB. Unsent drafts stay in memory until you quit. If delivery is uncertain, check webmail before sending again to avoid duplicates.
 
@@ -127,7 +158,7 @@ You can write and reply in plain text. Choose **Review and send** to check the r
 | Translate | Enable **Online translation**. Typing, getting a selection or importing text from the clipboard or a screenshot only fills the source field. Check the service and click **Translate** to send the text. If you select Google without a Google Cloud key, choose **Open Google Translate** and confirm. The text may remain in browser history. |
 | Capture | Select a region to annotate, pin, recognize text or record. [Windows OCR](https://learn.microsoft.com/en-us/uwp/api/windows.media.ocr) runs locally and depends on package identity and available languages. Use **Apply to screenshot** to put a translation back on the original screenshot while it is still open for editing. Choose system audio and microphone separately. Protected content may be unavailable. |
 | Devices and external storage | **Choose devices** manages visibility and low battery alerts separately. Controllers with discrete levels show those levels. XInput preferences follow the connection slot. **Keep 24 hours of computer battery history** records only time, charge and power source after you opt in. The chart shows gaps in sampling. Turning this switch off prompts to clear the history. Wait for Windows to confirm ejection before unplugging. Deleting files from removable drives can bypass the Recycle Bin. |
-| World clock and weather | Add up to five time zones. To see forecasts, enable **Online weather** and choose a city manually. City searches send your search term to [Open-Meteo](https://open-meteo.com/). Forecasts send the selected city’s coordinates. |
+| World clock and weather | Choose a location, check the forecast or add up to five time zones. [Open-Meteo](https://open-meteo.com/) receives city searches and forecast coordinates. Automatic refresh uses your Windows location rounded to two decimal places. Select **Stop using location** to turn it off. |
 | Calendar and workday countdown | Under **Calendar**, enable **Calendar marks** to select mainland China holidays and adjusted working days for **2025–2027**. Manually marked working days and days off take priority. Mark dates in other years yourself. You can also adjust your work schedule, lunch break and payday. |
 | Eye care | Defer or end a break. Even when reminders appear on every monitor, your Windows account stays unlocked. |
 | Quick links and Always on top | Links open in your default browser. Focus the target app before opening **Always on top**. Up to 128 exclusions match executable filenames, so apps with the same filename share a rule. Border highlights and sounds default to off. Existing custom borders are preserved. When quitting, the island requests removal of its own pins only. Windows may reject a change. |

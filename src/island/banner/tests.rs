@@ -19,9 +19,7 @@ fn sample(id: u64) -> Banner {
 }
 
 fn model() -> Summary {
-    let mut summary = state::summarize(&Settings::default(), &[], false);
-    summary.compact.clock = "22:08".into();
-    summary
+    state::summarize(&Settings::default(), &[], false)
 }
 
 #[test]
@@ -55,7 +53,7 @@ fn hover_reveals_only_the_current_preview_and_restores_the_source_on_leave() {
         .unwrap()
         .title
         .ends_with("第一行 第二行"));
-    assert_eq!(data.compact.clock, "22:08");
+    assert_eq!(Hit::of(&data, Part::Body), Some(Hit::Unread(7)));
 }
 
 #[test]
@@ -65,13 +63,13 @@ fn replacement_never_accepts_an_earlier_press_or_reuses_private_text() {
     let old = sample(14);
     inline.present(&mut data, &old, PreviewMode::Direct, || None);
     let open = Hit::of(&data, Part::Body);
-    let dismiss = Hit::of(&data, Part::Dismiss);
+    assert_eq!(Hit::of(&data, Part::Dismiss), None);
     inline.hold((old.page, old.id), false, true);
     let new = sample(15);
     inline.present(&mut data, &new, PreviewMode::Hover, || None);
     assert_eq!(inline.pinned(), None);
     assert_ne!(Hit::of(&data, Part::Body), open);
-    assert_ne!(Hit::of(&data, Part::Dismiss), dismiss);
+    assert_eq!(Hit::of(&data, Part::Dismiss), None);
     assert_eq!(inline.hold((old.page, old.id), false, true), None);
     assert_eq!(data.primary.unwrap().title, new.app);
 }
@@ -149,6 +147,77 @@ fn same_id_in_mail_and_notifications_has_distinct_hits_and_never_fakes_a_count()
     assert_eq!(data.compact.preview.as_ref().unwrap().count, 2);
     assert_eq!(Hit::of(&data, Part::Tools), None);
     assert_eq!(Hit::of(&data, Part::Playback), None);
+}
+
+#[test]
+fn unread_badge_outlives_private_previews_and_uses_the_global_count() {
+    let mut inline = Inline::default();
+    let mut data = model();
+    let banner = sample(8);
+    let mut unread = UnreadSummary {
+        id: banner.id,
+        app_id: banner.app_id.clone(),
+        app: banner.app.clone(),
+        icon: None,
+        window: None,
+        kind: banner.kind,
+        count: 2,
+        unknown: true,
+    };
+    inline.present_unread(&mut data, &unread, Some(&banner), PreviewMode::Direct, || None);
+    assert!(data.primary.as_ref().unwrap().title.contains(&banner.body));
+    let preview = data.compact.preview.as_ref().unwrap();
+    assert_eq!(preview.count_label().as_deref(), Some("2+"));
+    let image = preview.icon.clone().unwrap();
+    inline.present_unread(&mut data, &unread, None, PreviewMode::Direct, || panic!("reused icon"));
+    let preview = data.compact.preview.as_ref().unwrap();
+    assert!(preview.icon_only && Arc::ptr_eq(&image, preview.icon.as_ref().unwrap()));
+    assert!(!data.primary.as_ref().unwrap().title.contains(&banner.body));
+    assert_eq!(Hit::of(&data, Part::Body), Some(Hit::Unread(8)));
+    let resolved = Arc::new(paint::fallback(BannerKind::WeChat));
+    unread.icon = Some(resolved.clone());
+    inline.present_unread(&mut data, &unread, None, PreviewMode::Icon, || panic!("use resolved icon"));
+    let icon = data.compact.preview.as_ref().unwrap().icon.as_ref().unwrap();
+    assert!(Arc::ptr_eq(icon, &resolved));
+    unread.icon = None;
+    unread.id = 6;
+    unread.app = "QQ".into();
+    unread.kind = BannerKind::QQ;
+    unread.unknown = false;
+    inline.present_unread(&mut data, &unread, Some(&banner), PreviewMode::Direct, || None);
+    let preview = data.compact.preview.as_ref().unwrap();
+    assert!(preview.icon_only && !Arc::ptr_eq(&image, preview.icon.as_ref().unwrap()));
+    assert_eq!(preview.count_label().as_deref(), Some("2"));
+    assert_eq!(Hit::of(&data, Part::Body), Some(Hit::Unread(6)));
+    assert!(data.primary.as_ref().unwrap().title.starts_with("QQ"));
+}
+
+#[test]
+fn urgent_status_keeps_the_unread_source_without_showing_the_message_body() {
+    let mut inline = Inline::default();
+    let banner = sample(42);
+    let unread = UnreadSummary {
+        id: banner.id,
+        app_id: banner.app_id.clone(),
+        app: banner.app.clone(),
+        icon: None,
+        window: None,
+        kind: banner.kind,
+        count: 2,
+        unknown: true,
+    };
+    for (page, priority) in [(Page::Approvals, 100), (Page::Capture, 80), (Page::Agents, 80)] {
+        let mut data = model();
+        let status = Activity::new(page, priority, "Action required", 1);
+        data.primary = Some(status.clone());
+        inline.present_unread(&mut data, &unread, Some(&banner), PreviewMode::Direct, || None);
+        assert_eq!(data.compact.status.as_ref(), Some(&status));
+        assert_eq!(Hit::of(&data, Part::Body), Some(Hit::Unread(42)));
+        assert_eq!(Hit::of(&data, Part::Status), Some(Hit::Status(page)));
+        let visible = data.compact.preview.unwrap();
+        assert!(visible.icon_only && visible.count_label().as_deref() == Some("2+"));
+        assert!(!data.primary.unwrap().title.contains(&banner.body));
+    }
 }
 
 #[test]

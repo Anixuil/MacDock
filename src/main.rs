@@ -56,6 +56,7 @@ mod taskbar;
 mod tile;
 mod tray;
 
+mod weather_location;
 mod widget_cfg;
 mod widget_data;
 mod widgets;
@@ -861,6 +862,9 @@ impl App {
                     if matches!(de, DockEv::Settings) { self.open_settings(); }
                     return true;
                 }
+                if matches!(de, DockEv::Down | DockEv::RightUp | DockEv::MiddleUp) {
+                    self.collapse_island_on_outside_press();
+                }
                 // The periodic desktop render can stall the entire animation.
                 // Leave explicit wallpaper changes alone.
                 if matches!(de, DockEv::WallpaperCheck) {
@@ -981,6 +985,11 @@ impl App {
                 }
             }
             Ev::Bar(be) => {
+                if let menubar::BarEv::Down(x, _) | menubar::BarEv::RightUp(x) = be {
+                    if self.bar.as_ref().is_some_and(|bar| !bar.island.hit(x)) {
+                        self.collapse_island_on_outside_press();
+                    }
+                }
                 let Some(b) = self.bar.as_mut() else { return true };
                 b.auto_hide_dock = self.dock.auto_hide();
                 b.dock_hidden=b.standalone() || self.dock.cfg.dock_hidden;
@@ -1478,7 +1487,6 @@ fn main() {
         return;
     }
     stage::recover();
-    menubar::heal_login();
     // Settings always edit the unmasked configuration. Only use the runtime
     // copy to decide which desktop services and windows to start.
     let preferences = Config::load();

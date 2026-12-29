@@ -2,6 +2,7 @@
 //! worker can inspect permission and receive changes, but can never request
 //! access. Do not fall back to reading the Windows notification database.
 use super::super::api::wake;
+use super::icons::{IconQueue, SourceIcons};
 use super::inbox::{clean, App, Client, Notice, Policy, Stamp};
 use super::telegram::Target;
 use std::collections::{HashSet, VecDeque};
@@ -240,6 +241,7 @@ fn snapshot(
 
 pub(super) struct Feed {
     pub updates: Receiver<Update>,
+    icons: Arc<SourceIcons>,
     stop: Arc<AtomicBool>,
     poke: SyncSender<()>,
     worker: thread::JoinHandle<()>,
@@ -250,6 +252,8 @@ impl Feed {
         let (notify, updates) = mpsc::sync_channel::<Update>(8);
         let (poke, changes) = mpsc::sync_channel::<()>(1);
         let signal = poke.clone();
+        let icons = Arc::new(SourceIcons::default());
+        let worker_icons = icons.clone();
         let stop = Arc::new(AtomicBool::new(false));
         let cancel = stop.clone();
         let worker = thread::Builder::new()
@@ -267,7 +271,7 @@ impl Feed {
                     send(Update::State(Access::Unsupported));
                     return;
                 }
-                let outcome = listen(&policy, &cancel, &changes, signal, &send);
+                let outcome = listen(&policy, &cancel, &changes, signal, &send, host, &worker_icons);
                 if let Err(access) = outcome {
                     send(Update::State(access));
                 }
@@ -278,10 +282,16 @@ impl Feed {
             .ok()?;
         Some(Self {
             updates,
+            icons,
             stop,
             poke,
             worker,
         })
+    }
+
+    /// 按实际来源读取后台完成的图标。缓存随本次订阅释放，撤权后不会传给下一次订阅。
+    pub(super) fn icon(&self, app_id: &str) -> Option<Arc<tiny_skia::Pixmap>> {
+        self.icons.get(app_id)
     }
 
     pub(super) fn refresh(&self) {
@@ -305,6 +315,8 @@ fn listen(
     changes: &Receiver<()>,
     signal: SyncSender<()>,
     send: &impl Fn(Update),
+    host: isize,
+    icons: &SourceIcons,
 ) -> Result<(), Access> {
     let listener = UserNotificationListener::Current().map_err(|e| classify(Err(e)))?;
     let access = classify(listener.GetAccessStatus());
@@ -319,6 +331,7 @@ fn listen(
     let subscription = listener.NotificationChanged(&handler).ok();
     let interval = Duration::from_secs(if subscription.is_some() { 60 } else { 15 });
     let mut seen = Seen::default();
+    let mut pending_icons = IconQueue::default();
     let mut refresh = true;
     let mut next = Instant::now();
     let mut last = Access::Starting;
@@ -337,9 +350,11 @@ fn listen(
                         send(Update::State(Access::Allowed));
                         last = Access::Allowed;
                     }
-                    if matches!(&batch, Update::Batch { apps, notices } if !apps.is_empty() || !notices.is_empty())
-                    {
-                        send(batch);
+                    if let Update::Batch { apps, notices } = &batch {
+                        if !apps.is_empty() || !notices.is_empty() {
+                            pending_icons.enqueue(notices, policy);
+                            send(batch);
+                        }
                     }
                 }
                 Err(Access::Temporary) => {
@@ -356,6 +371,16 @@ fn listen(
                 } else {
                     interval
                 };
+        }
+        // 首次收取先交付通知，图标完成后单独唤醒。每次查询间优先处理系统的新批次。
+        if last == Access::Allowed && pending_icons.pending() {
+            let allowed =
+                || !stop.load(Ordering::Acquire) && classify(listener.GetAccessStatus()) == Access::Allowed;
+            if pending_icons.resolve_one(icons, allowed) {
+                wake(host);
+            }
+            refresh = changes.try_recv().is_ok();
+            continue;
         }
         // GetAccessStatus is cheap. Check independently of incoming toasts
         // so revocation is honored even when the desktop is idle.

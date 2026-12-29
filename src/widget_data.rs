@@ -695,18 +695,34 @@ fn enc(s: &str) -> String {
         .collect()
 }
 
+pub(crate) const LOCATION_ERROR: &str = "Allow Windows location access or enter a city.";
+
 fn fetch_weather(city: &str, lang: &str) -> Result<Weather, String> {
-    let get = |host: &str, path: &str| -> Result<serde_json::Value, String> {
+    fetch_weather_with(city, lang, crate::weather_location::current, |host, path| {
         let (status, body) = crate::claude_oauth::get(host, path, "Accept: application/json\r\n")?;
         if status != 200 {
             return Err(crate::i18n::fmt!("weather service answered {status}", "天气服务返回状态码 {status}"));
         }
         serde_json::from_str(&body).map_err(|_| "bad answer".to_string())
+    })
+}
+
+fn fetch_weather_with(
+    city: &str,
+    lang: &str,
+    locate: impl FnOnce() -> Option<(f64, f64)>,
+    get: impl Fn(&str, &str) -> Result<serde_json::Value, String>,
+) -> Result<Weather, String> {
+    let (lat, lon, place) = if city.trim().is_empty() {
+        let (lat, lon) = locate().ok_or(LOCATION_ERROR)?;
+        (lat, lon, "Current location".to_string())
+    } else {
+        let g = get("geocoding-api.open-meteo.com", &format!("/v1/search?name={}&count=1&language={lang}&format=json", enc(city.trim())))?;
+        let r = g["results"].get(0).ok_or("city not found")?;
+        let lat = r["latitude"].as_f64().ok_or("city not found")?;
+        let lon = r["longitude"].as_f64().ok_or("city not found")?;
+        (lat, lon, r["name"].as_str().unwrap_or(city).to_string())
     };
-    let g = get("geocoding-api.open-meteo.com", &format!("/v1/search?name={}&count=1&language={lang}&format=json", enc(city.trim())))?;
-    let r = g["results"].get(0).ok_or("city not found")?;
-    let (lat, lon) = (r["latitude"].as_f64().ok_or("city not found")?, r["longitude"].as_f64().ok_or("city not found")?);
-    let place = r["name"].as_str().unwrap_or(city).to_string();
     let f = get(
         "api.open-meteo.com",
         &format!("/v1/forecast?latitude={lat:.3}&longitude={lon:.3}&current=temperature_2m,weather_code,is_day,precipitation,wind_speed_10m,wind_direction_10m&hourly=weather_code,precipitation_probability,precipitation&forecast_hours=13&daily=temperature_2m_max,temperature_2m_min,sunset&timezone=auto&forecast_days=1"),
@@ -770,9 +786,6 @@ pub fn weather(city: &str) -> (Option<Result<Weather, String>>, u64) {
     let city = city.trim();
     let lang = if crate::i18n::lang() == crate::i18n::Lang::ZhCn { "zh" } else { "en" };
     let gen = WEATHER_GEN.load(Ordering::Relaxed);
-    if city.is_empty() {
-        return (None, gen);
-    }
     let key = format!("{lang}:{}", city.to_lowercase());
     let cur = WEATHER.lock().unwrap().as_ref().and_then(|m| m.get(&key).cloned());
     let stale = cur.as_ref().is_none_or(|(at, r)| at.elapsed() > Duration::from_secs(if r.is_ok() { 1800 } else { 300 }));
@@ -974,6 +987,26 @@ mod tests {
         assert_eq!(describe(96).1, 6);
         assert_eq!(enc("New York"), "New%20York");
         assert_eq!(enc("São"), "S%C3%A3o");
+    }
+
+    #[test]
+    fn weather_uses_only_the_selected_location_source() {
+        let denied = fetch_weather_with("", "en", || None, |_, _| panic!("unexpected network access"));
+        assert_eq!(denied.unwrap_err(), LOCATION_ERROR);
+        let forecast = |host: &str, path: &str| {
+            assert_eq!(host, "api.open-meteo.com");
+            assert!(path.contains("latitude=30.270&longitude=120.150"));
+            Ok(serde_json::json!({"current":{"temperature_2m":21}}))
+        };
+        let local = fetch_weather_with(" ", "en", || Some((30.27, 120.15)), forecast).unwrap();
+        assert_eq!(local.place, "Current location");
+        let manual = fetch_weather_with("杭州", "zh", || panic!("unexpected location access"), |host, path| {
+            if host == "geocoding-api.open-meteo.com" {
+                return Ok(serde_json::json!({"results":[{"name":"杭州","latitude":30.27,"longitude":120.15}]}));
+            }
+            forecast(host, path)
+        }).unwrap();
+        assert_eq!(manual.place, "杭州");
     }
 
     /// Live check against Open-Meteo (cargo test weather_live -- --ignored --nocapture).

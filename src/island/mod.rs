@@ -28,6 +28,7 @@ pub(crate) mod system;
 pub(crate) mod theme;
 pub(crate) mod tools;
 mod translate;
+pub(crate) mod weather_icon;
 pub(crate) use runtime::Host;
 pub(crate) use shortcuts::handles as is_hotkey;
 

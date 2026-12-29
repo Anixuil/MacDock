@@ -102,7 +102,7 @@ pub struct Tile {
     pub size: Size,
     /// index into ACCENTS, 0 = the kind's colour
     pub accent: u8,
-    /// countdown: its label; weather: the city
+    /// countdown: its label; weather: a fixed city, or empty for the current location
     pub text: String,
     /// countdown: "YYYY-MM-DD", or "MM-DD" for every year
     pub date: String,
@@ -364,6 +364,16 @@ mod tests {
         let (p, c, r) = pack(&[Small; 4], 2);
         assert_eq!(p[3], (1, 1, 1, 1));
         assert_eq!((c, r), (2, 2));
+    }
+
+    #[test]
+    fn weather_defaults_to_current_location_and_preserves_manual_cities() {
+        let mut cfg = WidgetCfg::default();
+        cfg.tiles = vec![Tile::new("weather"), Tile::new("weather")];
+        cfg.tiles[1].text = "杭州".into();
+        let saved = WidgetCfg::from_config(&json!({ "Widgets": cfg.to_value() }));
+        assert!(saved.tiles[0].text.is_empty());
+        assert_eq!(saved.tiles[1].text, "杭州");
     }
 
     #[test]

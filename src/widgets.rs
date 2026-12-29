@@ -404,8 +404,7 @@ pub fn preview(kind: &str) -> Option<Pixmap> {
     let mut tile = crate::widget_cfg::Tile::new(kind);
     tile.size = Size::Small;
     let zh = crate::i18n::lang() == crate::i18n::Lang::ZhCn;
-    if kind == "weather" { tile.text = if zh { "杭州" } else { "Hangzhou" }.into(); }
-    let weather = Weather { dusk: 0.,  place: tile.text.clone(), temp: 21., code: 1, day: true, hi: 25., lo: 15., precip: 0., wind_x: 0., rain_at: None };
+    let weather = Weather { dusk: 0.,  place: "Current location".into(), temp: 21., code: 1, day: true, hi: 25., lo: 15., precip: 0., wind_x: 0., rain_at: None };
     let mut w = Widgets::blank(0, HWND::default(), false);
     w.cfg.tiles = vec![tile];
     w.rate = Some([2_710_000,340_000]);
@@ -2549,21 +2548,21 @@ impl Widgets {
         let u = self.u();
         let k = self.k(r);
         let pad = 16.0 * u * k.sqrt();
-        let city = self.cfg.tiles[i].text.trim().to_string();
+        let city = self.cfg.tiles[i].text.trim();
+        let title = if city.is_empty() { tr("Current location") } else { city };
         let say = |me: &Self, pm: &mut Pixmap, head: &str, msg: &str| {
             me.text_fit(pm, head, 13.0, 700, WHITE, 0xF0, x + pad, y + pad - 2.0 * u, 0, w - 2.0 * pad);
             for (n, l) in me.wrap(msg, 13.0, 500, w - 2.0 * pad, 4).iter().enumerate() {
                 me.text(pm, l, 13.0, 500, WHITE, 0xB0, x + pad, y + pad + (24.0 + 18.0 * n as f32) * u, 0);
             }
         };
-        if city.is_empty() {
-            return say(self, pm, tr("Weather"), tr("Set a city in Edit Widgets"));
-        }
         let wx = match &d.weather[i] {
-            None => return say(self, pm, &city, tr("Loading…")),
-            Some(Err(e)) => return say(self, pm, &city, &format!("{} ({})", tr("Can't get the weather"), tr(e))),
+            None => return say(self, pm, title, tr("Loading…")),
+            Some(Err(e)) if e == widget_data::LOCATION_ERROR => return say(self, pm, title, tr(e)),
+            Some(Err(e)) => return say(self, pm, title, &format!("{} ({})", tr("Can't get the weather"), tr(e))),
             Some(Ok(wx)) => wx.clone(),
         };
+        let place = if city.is_empty() { title } else { &wx.place };
         let (cond, pic) = widget_data::describe(wx.code);
         let condition = if cond == "Clear" && crate::i18n::lang() == crate::i18n::Lang::ZhCn { "晴" } else { tr(cond) };
         let (c0, c1, light) = Self::sky(pic, wx.day);
@@ -2619,7 +2618,7 @@ impl Widgets {
             Self::glow(pm,&body,ax,y+h*0.28,h*1.1,light,0x78);
             Self::weather_art(pm,pic,wx.day,ax,y+45.*u,72.*u);
             let left=x+pad;
-            self.text_fit(pm,&wx.place,17.,600,WHITE,255,left,y+pad-3.*u,0,w-2.*pad-98.*u);
+            self.text_fit(pm,place,17.,600,WHITE,255,left,y+pad-3.*u,0,w-2.*pad-98.*u);
             self.text_fit(pm,&deg(wx.temp),62.,300,WHITE,255,left-3.*u,y+32.*u,0,w*0.54);
             self.text_fit(pm,condition,16.,600,WHITE,255,left,y+h-pad-38.*u,0,w*0.46);
             self.text_fit(pm,&hl,13.,500,WHITE,228,left,y+h-pad-15.*u,0,w*0.49);
@@ -2637,7 +2636,13 @@ impl Widgets {
         let (ax, ay) = (x + w - pad - art * 0.42, y + pad + art * 0.42);
         Self::glow(pm, &body, ax, ay, art * 1.5, light, 0x48);
         Self::weather_art(pm, pic, wx.day, ax, ay, art);
-        self.text_fit(pm, &wx.place, 13.0 * fk, 700, WHITE, 0xF4, x + pad, y + pad - 2.0 * u, 0, w - 2.0 * pad - art * 0.9);
+        let place_width = w - 2.0 * pad - art * 0.9;
+        let place = if city.is_empty() && self.text_w(place, 13.0 * fk, 700) > place_width {
+            tr("Auto")
+        } else {
+            place
+        };
+        self.text_fit(pm, place, 13.0 * fk, 700, WHITE, 0xF4, x + pad, y + pad - 2.0 * u, 0, place_width);
         let temp = deg(wx.temp);
         let big = if temp.chars().count() > 3 { 37. } else { 48. };
         self.text_fit(pm,&temp,big*k,300,WHITE,255,x+pad-2.*u,y+pad+20.*u*k,0,w-2.*pad);
@@ -2694,7 +2699,7 @@ impl Widgets {
             "traffic" => crate::shell::launch("ms-settings:network-status"),
             "notes" => crate::notes::open(),
             "tasks" => widget_data::edit_file(&widget_data::tasks_path(), widget_data::tasks_header()),
-            "weather" if !tile.text.trim().is_empty() => crate::shell::launch("bingweather:"),
+            "weather" if matches!(widget_data::weather(&tile.text).0, Some(Ok(_))) => crate::shell::launch("bingweather:"),
             "weather" | "countdown" => crate::push(crate::Ev::Settings(crate::fly_settings::Change::EditWidgets(self.index))),
             _ => {}
         }
@@ -3664,6 +3669,29 @@ mod tests {
         let pm = w.draw_all(&data(n, Some(Ok(wx)))).unwrap();
         let path = format!("target/widgets_{name}.png");
         assert!(gfx::save_png(&path, pm.width(), pm.height(), pm.data()));
+    }
+
+    #[test]
+    #[ignore = "Renders sample weather states to target without accessing location or the network"]
+    fn weather_location_preview() {
+        use crate::widget_cfg::Tile;
+        crate::i18n::set("zh-CN");
+        let mut w = fake(WidgetCfg {
+            tiles: vec![Tile::new("weather"); 3],
+            columns: 3,
+            ..WidgetCfg::default()
+        });
+        w.s = 1.5;
+        w.place();
+        w.build_glass();
+        let mut d = data(3, None);
+        d.weather[1] = Some(Err(widget_data::LOCATION_ERROR.into()));
+        d.weather[2] = Some(Ok(Weather {
+            place: "Current location".into(), temp: 21., code: 1, day: true,
+            hi: 25., lo: 15., precip: 0., wind_x: 0., rain_at: None, dusk: 0.,
+        }));
+        let pm = w.draw_all(&d).unwrap();
+        assert!(gfx::save_png("target/weather-location.png", pm.width(), pm.height(), pm.data()));
     }
 
     #[test]

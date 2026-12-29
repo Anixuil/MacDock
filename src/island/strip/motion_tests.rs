@@ -76,6 +76,25 @@ impl Screen {
 }
 
 #[test]
+fn countdown_tick_shows_the_final_text_on_the_first_frame() {
+    let mut data = prefs();
+    data.reduce_motion = false;
+    for dpi in [1., 1.5, 2.] {
+        data.primary = Some(Activity::new(Page::Countdown, 15, "距离下班 01:53:00", 1));
+        let mut screen = Screen::new(dpi, data.clone());
+        let before = screen.pixels.clone();
+        screen.step(1000);
+        data.primary = Some(Activity::new(Page::Countdown, 15, "距离下班 01:52:59", 1));
+        screen.update(data.clone());
+        let first = screen.pixels.clone();
+        assert!(first.data() != before.data());
+        assert!(!screen.strip.transitioning());
+        screen.step(300);
+        assert!(first.data() == screen.pixels.data());
+    }
+}
+
+#[test]
 fn reversing_a_hover_keeps_the_presented_position_and_speed_then_sleeps() {
     let mut s = Screen::new(2., prefs());
     s.strip.hovered = true;
@@ -125,20 +144,20 @@ fn palette_and_edge_light_interpolate_but_reduced_motion_and_high_contrast_snap(
     let mut summary = prefs();
     summary.rest = 1;
     let mut s = Screen::new(2., summary.clone());
-    let before = s.pixel(458., 15.);
+    let before = s.pixel(450., 15.);
     summary.light = Some(true);
     summary.tint = [190, 118, 250];
     s.update(summary.clone());
-    assert_eq!(s.pixel(458., 15.), before);
+    assert_eq!(s.pixel(450., 15.), before);
     s.step(27);
-    let mid = s.pixel(458., 15.);
+    let mid = s.pixel(450., 15.);
     s.step(175);
-    let end = s.pixel(458., 15.);
+    let end = s.pixel(450., 15.);
     assert!(before[0] < mid[0] && mid[0] < end[0]);
     assert!(!s.strip.transitioning());
     s.strip.hovered = true;
     s.prepare();
-    with_time(s.at, || s.strip.pointer(458., 12.));
+    with_time(s.at, || s.strip.pointer(450., 12.));
     s.step(180);
     assert!(!s.strip.transitioning());
     let glow = s.pixels.clone();
@@ -147,7 +166,7 @@ fn palette_and_edge_light_interpolate_but_reduced_motion_and_high_contrast_snap(
     assert_eq!(s.pixels.data(), glow.data());
     summary.contrast = true;
     s.update(summary.clone());
-    assert_eq!(s.pixel(458., 15.)[3], 255);
+    assert_eq!(s.pixel(450., 15.)[3], 255);
     assert!(!s.strip.transitioning());
     summary.contrast = false;
     summary.reduce_motion = true;
@@ -342,22 +361,40 @@ fn the_player_status_waits_for_the_flying_title_to_clear_the_strip() {
     );
 }
 
-fn clock() -> Summary {
+fn weather_entry() -> Summary {
     let mut data = prefs();
-    data.compact.clock = "23:40".into();
-    data.compact.expanded = true;
+    data.rest = 1;
+    data
+}
+
+fn forecast(temperature: f64, code: u32, is_day: bool, condition: &str) -> Summary {
+    let mut data = prefs();
+    data.compact.weather = Some(crate::island::api::WeatherNow {
+        temperature,
+        code: Some(code),
+        is_day,
+        condition: condition.into(),
+        stale: false,
+    });
     data
 }
 
 fn message(title: &str, count: u32, icon_only: bool) -> Summary {
-    let mut model = clock();
+    let mut model = prefs();
     model.primary = Some(Activity::new(Page::Notifications, 60, title, count));
     model.compact.preview = Some(Preview {
         id: 7,
         icon: None,
         count,
+        unknown: count == 0,
         icon_only,
     });
+    model
+}
+
+fn mail(title: &str, count: u32) -> Summary {
+    let mut model = message(title, count, false);
+    model.primary.as_mut().unwrap().page = Page::Mail;
     model
 }
 
@@ -380,8 +417,8 @@ fn check_targets(strip: &Strip, expected: &[Part]) {
     assert_eq!(strip.part(zone.right), None);
 }
 
-fn compact_samples() -> [Summary; 8] {
-    let idle = clock();
+fn compact_samples() -> [Summary; 13] {
+    let idle = weather_entry();
     let mut unread = idle.clone();
     unread.unread = 3;
     let mut alert = unread.clone();
@@ -397,6 +434,7 @@ fn compact_samples() -> [Summary; 8] {
     use crate::island::{
         api::{Banner, BannerKind},
         banner::Inline,
+        notifications::UnreadSummary,
         settings::PreviewMode,
     };
     let sample = Banner {
@@ -411,14 +449,37 @@ fn compact_samples() -> [Summary; 8] {
         body: "会议改到三点".into(),
         count: 3,
     };
+    let mut totals = UnreadSummary {
+        id: sample.id,
+        kind: sample.kind,
+        app_id: sample.app_id.clone(),
+        icon: None,
+        window: None,
+        app: sample.app.clone(),
+        count: 3,
+        unknown: false,
+    };
     let mut inline = Inline::default();
-    let mut incoming = clock();
-    inline.present(&mut incoming, &sample, PreviewMode::Hover, || None);
+    let mut incoming = prefs();
+    inline.present_unread(&mut incoming, &totals, None, PreviewMode::Hover, || None);
     inline.hold((sample.page, sample.id), false, true);
-    let mut expanded = clock();
-    inline.present(&mut expanded, &sample, PreviewMode::Hover, || None);
-    let mut icons = clock();
-    inline.present(&mut icons, &sample, PreviewMode::Icon, || None);
+    let mut expanded = prefs();
+    inline.present_unread(&mut expanded, &totals, Some(&sample), PreviewMode::Hover, || None);
+    let mut mixed = prefs();
+    totals.unknown = true;
+    totals.count = 2;
+    inline.present_unread(&mut mixed, &totals, None, PreviewMode::Icon, || None);
+    let mut signal = prefs();
+    totals.count = 0;
+    inline.present_unread(&mut signal, &totals, None, PreviewMode::Icon, || None);
+    let mut many = prefs();
+    totals.count = 125;
+    inline.present_unread(&mut many, &totals, None, PreviewMode::Icon, || None);
+    let mut approval = prefs();
+    totals.count = 3;
+    totals.unknown = false;
+    approval.primary = Some(Activity::new(Page::Approvals, 100, "Codex · 请求授权", 1));
+    inline.present_unread(&mut approval, &totals, Some(&sample), PreviewMode::Direct, || None);
     [
         idle,
         unread,
@@ -427,13 +488,18 @@ fn compact_samples() -> [Summary; 8] {
         cover,
         incoming,
         expanded,
-        icons,
+        mixed,
+        signal,
+        many,
+        mail("邮件", 1),
+        prefs(),
+        approval,
     ]
 }
 
 /// 同一条胶囊连续接收播放、通知和悬停快照。仅显式请求录制时才导出无声 BGRA 测试帧。
 #[test]
-fn clock_music_and_notification_return_to_the_same_single_row() {
+fn weather_music_and_notification_return_to_the_same_single_row() {
     use std::io::Write;
 
     let mut output = std::env::var_os("MACDOCK_CAPSULE_FRAMES")
@@ -454,10 +520,7 @@ fn clock_music_and_notification_return_to_the_same_single_row() {
             let frame = screen.strip.frame.unwrap();
             assert!((frame.height - HEIGHT).abs() < 0.01);
             assert!((frame.span.center - 480.).abs() < 0.01);
-            if screen.strip.has_part(Part::Dismiss) {
-                assert!(screen.strip.source_visible());
-                assert!(!screen.strip.has_part(Part::Playback));
-            }
+            assert!(!screen.strip.has_part(Part::Dismiss));
             if let Some(writer) = output.as_mut() {
                 canvas.fill(Color::from_rgba8(35, 30, 26, 255));
                 canvas.as_mut().draw_pixmap(
@@ -474,7 +537,6 @@ fn clock_music_and_notification_return_to_the_same_single_row() {
             }
         }
         assert!(!screen.strip.transitioning());
-        assert_eq!(screen.strip.has_part(Part::Dismiss), matches!(index, 5 | 6));
         assert_eq!(screen.strip.has_part(Part::Playback), matches!(index, 3 | 4));
     }
     assert_eq!(screen.strip.pulse_period(), 0);
@@ -504,11 +566,13 @@ fn compact_states_at_supported_scales() {
                 model.light = Some(light);
                 let screen = Screen::new(dpi, model);
                 let strip = &screen.strip;
-                assert_eq!(strip.frame.unwrap().height, HEIGHT);
+                assert_eq!(strip.frame.unwrap().height, if i == 11 { 4. } else { HEIGHT });
                 match i {
                     0..=2 => check_targets(strip, &[Body, Tools]),
                     3..=4 => check_targets(strip, &[Body, Playback, Tools]),
-                    _ => check_targets(strip, &[Body, Dismiss]),
+                    10 => check_targets(strip, &[Body, Dismiss]),
+                    12 => check_targets(strip, &[Body, Status]),
+                    _ => check_targets(strip, &[Body]),
                 }
                 assert!(strip.visual_span().unwrap().width <= 320.);
                 sheet.as_mut().draw_pixmap(
@@ -534,14 +598,150 @@ fn compact_states_at_supported_scales() {
     }
 }
 
+/// 走与实机相同的图标、文字、悬停和主题绘制路径。仅显式指定目录时写入合成样例。
 #[test]
-fn unread_pulse_never_moves_the_clock_or_exposes_a_historical_count() {
-    let mut data = clock();
+fn weather_capsules_at_supported_scales() {
+    let export = std::env::var_os("MACDOCK_ISLAND_CAPTURE_DIR")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
+    if export.is_some() {
+        crate::i18n::set("zh-CN");
+        gfx::load_fonts();
+    }
+    let sample = |temp, code, day| {
+        forecast(temp, code, day, crate::island::calendar::describe_weather(Some(code)))
+    };
+    let mut open = sample(12., 2, true);
+    open.open = true;
+    let mut pending = prefs();
+    pending.compact.weather_pending = true;
+    let cases = [
+        sample(12., 2, true),
+        open,
+        sample(-12., 73, true),
+        sample(17., 0, false),
+        sample(8., 63, true),
+        sample(31., 0, true),
+        pending,
+    ];
+    for dpi in [1., 1.25, 1.5, 2.] {
+        for light in [false, true] {
+            let w = (220. * dpi) as u32;
+            let h = (38. * dpi) as u32;
+            let mut sheet = Pixmap::new(w, h * cases.len() as u32).unwrap();
+            let bg = if light { [241, 236, 230] } else { [35, 30, 26] };
+            sheet.fill(Color::from_rgba8(bg[0], bg[1], bg[2], 255));
+            for (i, mut model) in cases.iter().cloned().enumerate() {
+                model.light = Some(light);
+                model.reduce_motion = true;
+                let hover = !model.open;
+                let mut s = Screen::new(dpi, model);
+                s.strip.hovered = hover;
+                s.prepare();
+                check_targets(&s.strip, &[Part::Body, Part::Tools]);
+                assert_eq!(s.strip.frame.unwrap().height, HEIGHT);
+                assert!(s.strip.content.weather_width().is_some());
+                assert!(!s.strip.transitioning());
+                assert_eq!(s.strip.pulse_period(), 0);
+                sheet.as_mut().draw_pixmap(
+                    (w as i32 - s.pixels.width() as i32) / 2,
+                    i as i32 * h as i32 + (h as i32 - s.pixels.height() as i32) / 2,
+                    s.pixels.as_ref(),
+                    &PixmapPaint::default(),
+                    Transform::identity(),
+                    None,
+                );
+            }
+            if let Some(dir) = &export {
+                let tone = if light { "light" } else { "dark" };
+                let path = dir.join(format!("weather-strip-{tone}-{}.png", (100. * dpi) as u32));
+                assert!(gfx::save_png(&path.to_string_lossy(), w, sheet.height(), sheet.data()));
+            }
+        }
+    }
+}
+
+#[test]
+fn weather_appears_on_hover_and_focus_and_returns_to_the_configured_handle() {
+    for dpi in [1., 1.25, 1.5, 2.] {
+        for rest in [0, 2] {
+            let mut data = forecast(-18., 71, false, "小雪");
+            data.rest = rest;
+            let mut s = Screen::new(dpi, data.clone());
+            let line = s.strip.visual_span().unwrap();
+            let height = if rest == 0 { 4. } else { 0. };
+            assert_eq!(line.width, HANDLE);
+            assert_eq!(s.strip.frame.unwrap().height, height);
+            let blank = s.pixels.clone();
+            s.strip.hovered = true;
+            s.prepare();
+            s.step(270);
+            let full = s.strip.visual_span().unwrap();
+            let compact = s.strip.content.weather_width().unwrap();
+            assert!(full.width > compact && compact > IDLE);
+            check_targets(&s.strip, &[Part::Body, Part::Tools]);
+            s.strip.reset_pointer();
+            s.strip.focused = Some(Part::Body);
+            s.prepare();
+            s.step(270);
+            assert_eq!(s.strip.visual_span(), Some(full));
+            s.strip.focused = None;
+            data.open = true;
+            s.update(data.clone());
+            s.step(270);
+            assert_eq!(s.strip.visual_span().unwrap().width, compact);
+            check_targets(&s.strip, &[Part::Body, Part::Tools]);
+            data.open = false;
+            s.update(data);
+            s.step(270);
+            assert_eq!(s.strip.visual_span(), Some(line));
+            assert_eq!(s.strip.frame.unwrap().height, height);
+            assert_eq!(s.pixels.data(), blank.data());
+            assert_eq!(s.strip.animation_deadline(), None);
+        }
+    }
+}
+
+#[test]
+fn a_narrow_menu_drops_the_condition_before_the_temperature_and_keeps_activity_priority() {
+    for dpi in [1., 1.25, 1.5, 2.] {
+        let mut model = forecast(-23., 75, true, "Heavy snow");
+        model.reduce_motion = true;
+        let mut s = Screen::new(dpi, model.clone());
+        s.strip.hovered = true;
+        s.prepare();
+        let compact = s.strip.content.weather_width().unwrap();
+        assert!(s.strip.visual_span().unwrap().width > compact);
+        let half = compact * 0.5 + CLEARANCE + 1.;
+        s.space.left = 480. - half;
+        s.space.right = 480. + half;
+        s.prepare();
+        assert_eq!(s.strip.visual_span().unwrap().width, compact);
+        check_targets(&s.strip, &[Part::Body, Part::Tools]);
+        let image = s.pixels.clone();
+        model.compact.weather.as_mut().unwrap().condition.clear();
+        s.update(model.clone());
+        assert_eq!(s.pixels.data(), image.data());
+        // 图标和天气码保持不变时，改变温度必须单独更新数字。
+        model.compact.weather.as_mut().unwrap().temperature = -24.;
+        s.update(model.clone());
+        assert_ne!(s.pixels.data(), image.data());
+        for mut active in [message("未读", 3, true), music(42, "Morning", 170)] {
+            let before = Screen::new(dpi, active.clone());
+            active.compact.weather.clone_from(&model.compact.weather);
+            let with_weather = Screen::new(dpi, active);
+            assert_eq!(before.pixels.data(), with_weather.pixels.data());
+            assert!(with_weather.strip.content.weather_width().is_none());
+        }
+    }
+}
+
+#[test]
+fn fallback_pulse_never_exposes_a_historical_count() {
+    let mut data = weather_entry();
     let mut s = Screen::new(2., data.clone());
     let original = s.pixels.clone();
     let span = s.strip.visual_span().unwrap();
-    let region = IntRect::from_xywh(((span.left() + 24.) * s.dpi).round() as i32, 0, 146, 60).unwrap();
-    let text = original.clone_rect(region).unwrap();
     assert_eq!(s.strip.pulse_period(), 0);
     data.unread = 1;
     s.update(data.clone());
@@ -554,7 +754,6 @@ fn unread_pulse_never_moves_the_clock_or_exposes_a_historical_count() {
     assert_eq!(first.data(), s.pixels.data());
     s.step(1400);
     assert_ne!(first.data(), s.pixels.data());
-    assert_eq!(text.data(), s.pixels.clone_rect(region).unwrap().data());
     assert_eq!(s.strip.visual_span(), Some(span));
     data.reduce_motion = true;
     s.update(data.clone());
@@ -592,7 +791,7 @@ fn removing_preview_details_discards_text_and_icon_on_the_first_frame() {
 
 #[test]
 fn focused_part_tracks_the_visible_bounds_during_resizing() {
-    let mut s = Screen::new(1.25, clock());
+    let mut s = Screen::new(1.25, weather_entry());
     let original = s.pixels.clone();
     s.strip.focused = Some(Part::Tools);
     s.step(0);
@@ -609,16 +808,17 @@ fn focused_part_tracks_the_visible_bounds_during_resizing() {
     s.update(message("长消息", 2, false));
     s.step(320);
     check_targets(&s.strip, &[Part::Body]);
-    assert_eq!(s.strip.visual_span().unwrap().width, ICON);
+    assert!(s.strip.source_visible());
+    assert_eq!(s.strip.visual_span().unwrap().width, 44.);
     s.space.left = 470.;
     s.prepare();
     assert!(s.strip.parts().is_empty());
 }
 
 #[test]
-fn a_notification_cannot_be_dismissed_before_its_source_is_visible() {
+fn mail_cannot_be_dismissed_before_its_source_is_visible() {
     for dpi in [1., 1.25, 1.5, 2.] {
-        let mut s = Screen::new(dpi, message("Sample", 1, false));
+        let mut s = Screen::new(dpi, mail("Sample", 1));
         for available in [56., 72., 84., 90., 96., 115., 145.] {
             s.space.left = 480. - available * 0.5 - CLEARANCE;
             s.space.right = 480. + available * 0.5 + CLEARANCE;
@@ -635,58 +835,220 @@ fn a_notification_cannot_be_dismissed_before_its_source_is_visible() {
 }
 
 #[test]
-fn localized_clocks_keep_their_full_width_as_other_slots_fall_away() {
+fn compact_unread_counts_fit_and_remain_visible_when_pressed() {
     for dpi in [1., 1.25, 1.5, 2.] {
-        for value in ["23:40", "11:40 PM", "下午 11:40"] {
-            let mut data = clock();
-            data.compact.clock = value.into();
-            data.compact.offline = true;
-            data.compact.low_battery = true;
-            data.glass = false;
-            data.width_limit = 144.;
+        for (count, unknown, expected) in [
+            (0, true, None),
+            (1, false, Some("1")),
+            (2, true, Some("2+")),
+            (99, false, Some("99")),
+            (99, true, Some("99+")),
+            (100, false, Some("99+")),
+            (u32::MAX, true, Some("99+")),
+        ] {
+            let mut data = message("微信 · 共计未读", count, true);
+            let preview = data.compact.preview.as_mut().unwrap();
+            preview.unknown = unknown;
+            assert_eq!(preview.count_label().as_deref(), expected);
             let mut s = Screen::new(dpi, data);
-            let digits = Font {
-                face: gfx::ui_face(),
-                px: (14. * dpi).round() as i32,
-                weight: 600,
-            };
-            let expected = gfx::smooth_text_width(value, digits) as f32 / dpi;
-            assert!(s.strip.target().unwrap().width <= 144.);
-            for available in [144., 110., 92., 80.] {
-                if expected + 12. > available {
-                    continue;
-                }
-                s.space.left = 480. - available * 0.5 - CLEARANCE;
-                s.space.right = 480. + available * 0.5 + CLEARANCE;
-                s.prepare();
-                s.step(300);
-                let area = s.strip.parts()[0].1;
-                let mut left = area.right;
-                let mut right = area.left;
-                // 深色不透明底板上只统计中性亮字，橙色状态图标不能替代时间。
-                for y in (7. * dpi) as usize..(23. * dpi) as usize {
-                    for x in area.left..area.right {
-                        let i = 4 * (y * s.pixels.width() as usize + x as usize);
-                        if s.pixels.data()[i..i + 3].iter().all(|v| *v > 163) {
-                            left = left.min(x);
-                            right = right.max(x);
-                        }
-                    }
-                }
-                let actual = (right - left + 1) as f32 / dpi;
-                assert!(
-                    actual >= expected - 6.,
-                    "{value} at {dpi}x: {actual} of {expected}"
-                );
+            let span = s.strip.visual_span().unwrap();
+            assert!(span.width < IDLE && span.width > HANDLE);
+            assert_eq!(s.strip.content.notice_width(), Some(span.width));
+            assert!(s.strip.source_visible());
+            assert!(s.strip.label().is_none());
+            assert_eq!(s.strip.pulse_period(), if count == 0 { 120 } else { 0 });
+            let before = s.pixels.clone();
+            let zone = s.strip.zone().unwrap();
+            s.step(60_000);
+            assert_eq!(s.strip.visual_span(), Some(span));
+            if count > 0 {
+                assert_eq!(before.data(), s.pixels.data());
             }
+            s.strip.pressed = true;
+            s.step(0);
+            s.step(90);
+            check_targets(&s.strip, &[Part::Body]);
+            assert_eq!(s.strip.zone(), Some(zone));
+            assert!(s.strip.source_visible());
+            let frame = s.strip.frame.unwrap();
+            // 角标位于图标右侧。按压时仍能从右半区读到数字或提示点的前景色。
+            let x0 = ((frame.span.left() + 26.) * dpi).ceil() as usize;
+            let x1 = (frame.span.right() * dpi).floor() as usize;
+            let visible = ((10. * dpi) as usize..(20. * dpi) as usize).any(|y| {
+                (x0..x1).any(|x| {
+                    let idx = 4 * (y * s.pixels.width() as usize + x);
+                    let bgr = &s.pixels.data()[idx..idx + 3];
+                    bgr[1] > 125 && bgr[1] > bgr[2].saturating_add(30)
+                })
+            });
+            assert!(visible, "{expected:?} at {dpi}x");
         }
     }
 }
 
 #[test]
-fn shrinking_an_expanded_message_keeps_the_dismiss_button_out_of_its_title() {
-    let mut preview = message(&"长标题和摘要".repeat(30), 125, false);
-    preview.compact.clock = "11:59 PM".into();
+fn hover_and_keyboard_reveal_the_same_tools_then_restore_the_unread_icon() {
+    for dpi in [1., 1.25, 1.5, 2.] {
+        let mut s = Screen::new(dpi, message("微信 · 共计未读", 3, true));
+        let compact = s.strip.visual_span().unwrap();
+        check_targets(&s.strip, &[Part::Body]);
+        s.strip.hovered = true;
+        s.prepare();
+        s.step(250);
+        check_targets(&s.strip, &[Part::Body, Part::Tools]);
+        assert_eq!(s.strip.label(), Some("微信 · 共计未读"));
+        let expanded = s.strip.visual_span().unwrap();
+        assert!(expanded.width > compact.width);
+        s.strip.focused = Some(Part::Body);
+        s.strip.reset_pointer();
+        s.prepare();
+        s.step(250);
+        assert_eq!(s.strip.visual_span(), Some(expanded));
+        check_targets(&s.strip, &[Part::Body, Part::Tools]);
+        s.strip.focused = None;
+        s.prepare();
+        s.step(250);
+        assert_eq!(s.strip.visual_span(), Some(compact));
+        assert!(s.strip.label().is_none());
+        check_targets(&s.strip, &[Part::Body]);
+        s.update(prefs());
+        s.step(250);
+        assert_eq!(s.strip.visual_span().unwrap().width, HANDLE);
+        assert_eq!(s.strip.frame.unwrap().height, 4.);
+        assert!(!s.strip.transitioning());
+    }
+}
+
+#[test]
+fn unread_priority_keeps_the_count_in_an_asymmetric_menu_gap() {
+    let mut s = Screen::new(1.25, message("微信", 125, true));
+    let compact = s.strip.visual_span().unwrap();
+    s.space.left = 472.;
+    s.space.right = 576.;
+    s.prepare();
+    s.step(250);
+    let shifted = s.strip.visual_span().unwrap();
+    assert!(shifted.left() >= s.space.left + CLEARANCE);
+    assert!(shifted.right() <= s.space.right - CLEARANCE);
+    assert_eq!(shifted.width, compact.width);
+    s.strip.hovered = true;
+    s.prepare();
+    s.step(250);
+    check_targets(&s.strip, &[Part::Body]);
+    assert_eq!(s.strip.visual_span(), Some(shifted));
+    s.space.right = s.space.left + 2. * CLEARANCE + ICON;
+    s.prepare();
+    s.step(250);
+    assert_eq!(s.strip.visual_span().unwrap().width, ICON);
+    assert!(s.strip.source_visible());
+    check_targets(&s.strip, &[Part::Body]);
+}
+
+#[test]
+fn unread_and_status_have_independent_focus_and_keep_private_text_off_the_strip() {
+    use Part::*;
+    for dpi in [1., 1.25, 1.5, 2.] {
+        let mut data = message("不应显示的通知正文", 2, true);
+        data.compact.preview.as_mut().unwrap().unknown = true;
+        data.compact.status = Some(Activity::new(Page::Approvals, 100, "Codex · 请求授权", 1));
+        let mut s = Screen::new(dpi, data.clone());
+        check_targets(&s.strip, &[Body, Status]);
+        assert!(s.strip.label().is_none());
+        let body = s.strip.parts()[0].1;
+        let compact = s.strip.content.notice_width().unwrap();
+        assert_eq!(body.right - body.left, (compact * dpi).round() as i32);
+        s.strip.focused = Some(Status);
+        s.prepare();
+        s.step(250);
+        check_targets(&s.strip, &[Body, Status, Tools]);
+        let targets = s.strip.parts();
+        assert!(s.strip.label().is_none());
+        let focused = s.pixels.clone();
+        // 即使上游错误地同时传入短时预览，正文也不能取代右侧活动标题。
+        data.primary.as_mut().unwrap().title = "Another private message".into();
+        data.compact.preview.as_mut().unwrap().icon_only = false;
+        s.update(data.clone());
+        assert_eq!(s.pixels.data(), focused.data());
+        s.strip.pressed = true;
+        s.step(0);
+        s.step(90);
+        assert_eq!(s.strip.parts(), targets);
+        s.strip.pressed = false;
+        s.step(0);
+        s.step(160);
+        s.strip.focused = Some(Body);
+        s.prepare();
+        assert_ne!(s.pixels.data(), focused.data());
+        data.compact.status = Some(Activity::new(Page::Capture, 85, "正在录屏", 1));
+        s.update(data);
+        s.step(250);
+        check_targets(&s.strip, &[Body, Status, Tools]);
+        assert!(s.strip.label().is_none());
+    }
+}
+
+#[test]
+fn an_invisible_status_has_no_hit_target_during_resize_or_while_closing() {
+    for dpi in [1., 1.25, 1.5, 2.] {
+        for count in [0, 3, 125] {
+            let mut data = message("通知来源", count, true);
+            data.compact.status = Some(Activity::new(Page::Agents, 80, "等待输入".repeat(20), 1));
+            let mut s = Screen::new(dpi, data.clone());
+            let compact = s.strip.content.notice_width().unwrap();
+            check_targets(&s.strip, &[Part::Body, Part::Status]);
+            s.strip.hovered = true;
+            s.space.left = 434.;
+            s.space.right = 526.;
+            s.prepare();
+            check_targets(&s.strip, &[Part::Body]);
+            s.step(250);
+            assert_eq!(s.strip.visual_span().unwrap().width, compact);
+            assert!(s.strip.source_visible());
+            assert_eq!(s.strip.pulse_period(), if count == 0 { 120 } else { 0 });
+            s.space.left = 260.;
+            s.space.right = 700.;
+            s.prepare();
+            check_targets(&s.strip, &[Part::Body]);
+            s.step(250);
+            check_targets(&s.strip, &[Part::Body, Part::Status, Part::Tools]);
+            data.compact.status = None;
+            s.strip.reset_pointer();
+            s.update(data);
+            check_targets(&s.strip, &[Part::Body]);
+            s.step(250);
+            assert_eq!(s.strip.visual_span().unwrap().width, compact);
+        }
+    }
+}
+
+#[test]
+fn closing_an_idle_panel_shrinks_to_the_short_handle_even_after_interrupting_a_transition() {
+    for reduced in [false, true] {
+        let mut data = prefs();
+        data.reduce_motion = reduced;
+        data.open = true;
+        let mut s = Screen::new(1.5, data.clone());
+        check_targets(&s.strip, &[Part::Body, Part::Tools]);
+        data.open = false;
+        s.update(data.clone());
+        s.step(45);
+        s.update(message("微信", 2, true));
+        s.step(60);
+        s.update(data);
+        if !reduced {
+            s.step(250);
+        }
+        assert_eq!(s.strip.frame.unwrap().height, 4.);
+        assert_eq!(s.strip.visual_span().unwrap().width, HANDLE);
+        check_targets(&s.strip, &[Part::Body]);
+        assert_eq!(s.strip.pulse_period(), 0);
+        assert_eq!(s.strip.animation_deadline(), None);
+    }
+}
+
+#[test]
+fn shrinking_an_expanded_mail_keeps_the_dismiss_button_out_of_its_title() {
+    let mut preview = mail(&"长标题和摘要".repeat(30), 125);
     let mut s = Screen::new(1.5, preview.clone());
     assert!(s.strip.has_part(Part::Dismiss));
     let original = s.strip.visual_span().unwrap().width;

@@ -709,23 +709,6 @@ mod login_tests {
     }
 }
 
-/// At start: when "Open MacDock at Login" is on but its Run value points at an exe that is no longer there
-/// (macdock.exe moved, or unzipped again somewhere else), point it at this one, so the next login starts it (#25).
-pub fn heal_login() {
-    let Some(cmd) = run_value() else { return };
-    let path = cmd.trim().trim_matches('"');
-    if path.is_empty() || std::path::Path::new(path).is_file() {
-        return;
-    }
-    unsafe {
-        let mut k = HKEY::default();
-        if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, KEY_SET_VALUE, &mut k).is_ok() {
-            set_run_value(k);
-            let _ = RegCloseKey(k);
-        }
-    }
-}
-
 // ------------------------------------------------------------------ window
 
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
@@ -820,7 +803,7 @@ fn island_pointer_opens_once_only_after_a_complete_click_and_never_eats_adjacent
     dispatch(&mut bar,WM_LBUTTONDOWN,x);
     assert!(bar.island.pressed&&take().is_empty());
     dispatch(&mut bar,WM_LBUTTONUP,x);
-    assert!(matches!(take().as_slice(),[Ev::Island(island::Event::Activate(island::banner::Hit::Clock))]));
+    assert!(matches!(take().as_slice(),[Ev::Island(island::Event::Activate(island::banner::Hit::Overview))]));
     dispatch(&mut bar,WM_LBUTTONDOWN,x);
     dispatch(&mut bar,WM_MOUSELEAVE,x);
     dispatch(&mut bar,WM_LBUTTONUP,x);
@@ -2375,7 +2358,7 @@ impl MenuBar {
         let mut bar=Self::with_status(HWND::default(),true,true,true,(width,1040.,dpi),Some((100,true,true)),Net::Wifi(4));
         bar.app_name=app.into();
         bar.profile=AppMenu::detect(app);
-        bar.clock = format!("12月26日 周六  {}", data.compact.clock);
+        bar.clock = "12月26日 周六  22:08".into();
         bar.dark_text=light;
         bar.reduce_motion=true;
         bar.island.update(Some(data));

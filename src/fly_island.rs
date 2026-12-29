@@ -27,6 +27,7 @@ mod battery;
 mod controls;
 mod handoff;
 mod identity;
+mod weather;
 #[cfg(test)]
 mod motion_tests;
 #[cfg(test)]
@@ -57,6 +58,7 @@ pub(crate) struct IslandPanel {
     motion: Motion,
     inputs: Inputs,
     wrapping: wrap::WrapCache,
+    weather_art: weather::WeatherArt,
     page_buffer: Vec<u8>,
     row_buffer: Vec<u8>,
     liquid: bool,
@@ -111,6 +113,7 @@ impl IslandPanel {
             motion: Motion::new(theme),
             inputs: Inputs::default(),
             wrapping: wrap::WrapCache::default(),
+            weather_art: weather::WeatherArt::default(),
             page_buffer: Vec::new(),
             row_buffer: Vec::new(),
             liquid: false,
@@ -569,6 +572,7 @@ impl IslandPanel {
         let theme = self.theme;
         match row {
             Row::NowPlaying(card) => return self.track_card(ui, card, y),
+            Row::Weather(card) => return self.weather_card(ui, card, y, identity.key),
             Row::BatteryHistory(points) => return self.battery_history(ui, points, y),
             Row::Quotas(values) => {
                 let columns = values.len().clamp(1, 4);

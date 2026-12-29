@@ -4,7 +4,8 @@ mod paint;
 mod tests;
 
 use super::{
-    api::{Activity, Banner, BannerAction, Page},
+    api::{Activity, Banner, BannerAction, BannerKind, Page},
+    notifications::UnreadSummary,
     settings::PreviewMode,
     strip::{Part, Preview, Summary},
 };
@@ -17,7 +18,9 @@ pub(crate) type Key = (Page, u64);
 /// 指针按下、松开和主循环分发都校验同一个目标，避免切歌或连发通知导致误操作。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Hit {
-    Clock,
+    Overview,
+    Unread(u64),
+    Status(Page),
     Tools,
     Activity(Page),
     Playback(u64),
@@ -28,6 +31,15 @@ impl Hit {
     pub(crate) fn of(data: &Summary, part: Part) -> Option<Self> {
         if let Some(preview) = &data.compact.preview {
             let key = (data.primary.as_ref()?.page, preview.id);
+            // 顶栏只进入未读列表。保留来源标识用于校验按下和松开，不在此处处理单条通知。
+            if key.0 == Page::Notifications {
+                return match part {
+                    Part::Body => Some(Self::Unread(preview.id)),
+                    Part::Status => data.compact.status.as_ref().map(|activity| Self::Status(activity.page)),
+                    Part::Tools => Some(Self::Tools),
+                    _ => None,
+                };
+            }
             return match part {
                 Part::Body => Some(Self::Message(key, BannerAction::Open)),
                 Part::Dismiss => Some(Self::Message(key, BannerAction::Dismiss)),
@@ -38,7 +50,7 @@ impl Hit {
             Part::Body => Some(
                 data.primary
                     .as_ref()
-                    .map_or(Self::Clock, |a| Self::Activity(a.page)),
+                    .map_or(Self::Overview, |a| Self::Activity(a.page)),
             ),
             Part::Tools => Some(Self::Tools),
             Part::Playback if data.primary.as_ref()?.page == Page::Music => {
@@ -48,9 +60,18 @@ impl Hit {
         }
     }
 
+    pub(crate) fn preview_key(self) -> Option<Key> {
+        match self {
+            Self::Unread(id) => Some((Page::Notifications, id)),
+            Self::Message(key, _) => Some(key),
+            _ => None,
+        }
+    }
+
     pub(crate) fn part(self) -> Part {
         match self {
             Self::Message(_, BannerAction::Dismiss) => Part::Dismiss,
+            Self::Status(_) => Part::Status,
             Self::Tools => Part::Tools,
             Self::Playback(_) => Part::Playback,
             _ => Part::Body,
@@ -92,7 +113,62 @@ impl Inline {
         old
     }
 
-    /// 展示快照来自已执行权限检查的模块。源变化时旧标题、悬停和图标都不能跨到新消息。
+    /// 只按来源和通知身份复用图标。新消息不会继承旧消息的悬停权限。
+    fn bind(
+        &mut self,
+        key: Key,
+        kind: BannerKind,
+        resolved: Option<&Arc<Pixmap>>,
+        icon: impl FnOnce() -> Option<Pixmap>,
+    ) {
+        if self.key != Some(key) {
+            self.clear();
+            self.key = Some(key);
+        }
+        // 独立模式下没有程序坞图标列表。后台返回真实图标后可原位替换备用图标。
+        if let Some(image) = resolved {
+            self.icon = Some(image.clone());
+        } else if self.icon.is_none() {
+            let image = icon()
+                .filter(|image| image.pixels().iter().any(|pixel| pixel.alpha() != 0))
+                .unwrap_or_else(|| paint::fallback(kind));
+            self.icon = Some(Arc::new(image));
+        }
+    }
+
+    /// 提醒到期只收回正文。来源、确切条数和未知标记始终来自当前可见的未读记录。
+    pub(super) fn present_unread(
+        &mut self,
+        summary: &mut Summary,
+        unread: &UnreadSummary,
+        preview: Option<&Banner>,
+        mode: PreviewMode,
+        icon: impl FnOnce() -> Option<Pixmap>,
+    ) {
+        self.bind((Page::Notifications, unread.id), unread.kind, unread.icon.as_ref(), icon);
+        // 审批、录屏等重要状态与常驻提醒并排显示。此时正文不占用状态操作区。
+        summary.compact.status = summary.primary.take().filter(|activity| activity.priority >= 80);
+        let revealed = preview.filter(|b| {
+            summary.compact.status.is_none() && b.page == Page::Notifications && b.id == unread.id
+                && (mode == PreviewMode::Direct || mode == PreviewMode::Hover && self.pinned().is_some())
+        });
+        let title = match revealed {
+            Some(banner) => caption(banner, true),
+            None if unread.count > 0 => format!("{} · {}", unread.app, t("Total unread")),
+            None => unread.app.clone(),
+        };
+        summary.unread = unread.count;
+        summary.attention = unread.unknown;
+        Self::show(summary, Page::Notifications, title, Preview {
+            id: unread.id,
+            icon: self.icon.clone(),
+            count: unread.count,
+            unknown: unread.unknown,
+            icon_only: revealed.is_none(),
+        });
+    }
+
+    /// 短时预览只使用来源模块授权的标题和正文。
     pub(super) fn present(
         &mut self,
         summary: &mut Summary,
@@ -100,26 +176,22 @@ impl Inline {
         mode: PreviewMode,
         icon: impl FnOnce() -> Option<Pixmap>,
     ) {
-        let key = (banner.page, banner.id);
-        if self.key != Some(key) {
-            self.clear();
-            self.key = Some(key);
-            let image = icon()
-                .filter(|image| image.pixels().iter().any(|pixel| pixel.alpha() != 0))
-                .unwrap_or_else(|| paint::fallback(banner.kind));
-            self.icon = Some(Arc::new(image));
-        }
+        self.bind((banner.page, banner.id), banner.kind, None, icon);
+        summary.compact.status = None;
         let reveal =
             mode == PreviewMode::Direct || mode == PreviewMode::Hover && self.pinned().is_some();
-        let title = caption(banner, reveal);
-        let count = banner.count.min(u32::MAX as usize) as u32;
-        summary.primary = Some(Activity::new(banner.page, 60, title, count));
-        summary.compact.preview = Some(Preview {
+        Self::show(summary, banner.page, caption(banner, reveal), Preview {
             id: banner.id,
             icon: self.icon.clone(),
-            count,
+            count: banner.count.min(u32::MAX as usize) as u32,
+            unknown: false,
             icon_only: mode == PreviewMode::Icon,
         });
+    }
+
+    fn show(summary: &mut Summary, page: Page, title: String, preview: Preview) {
+        summary.primary = Some(Activity::new(page, 60, title, preview.count));
+        summary.compact.preview = Some(preview);
         // 正在后台播放的曲目不能把波形或跨窗口封面带到消息上。
         summary.playing = false;
         summary.music_open = false;

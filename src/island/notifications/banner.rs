@@ -4,6 +4,21 @@ use crate::i18n::t;
 use crate::island::api::{Banner, BannerAction, BannerKind};
 use std::time::Instant;
 
+impl Client {
+    /// 临时预览和常驻未读图标使用同一种来源分类。
+    pub(super) fn banner_kind(self) -> BannerKind {
+        match self {
+            Self::WeChat => BannerKind::WeChat,
+            Self::QQ => BannerKind::QQ,
+            Self::Telegram => BannerKind::Telegram,
+            Self::WeCom => BannerKind::WeCom,
+            Self::DingTalk => BannerKind::DingTalk,
+            Self::Feishu => BannerKind::Feishu,
+            Self::Other => BannerKind::Other,
+        }
+    }
+}
+
 impl Notifications {
     pub(super) fn notification_banner(&self, ctx: &Context<'_>) -> Option<Banner> {
         if !ctx.enabled
@@ -24,21 +39,12 @@ impl Notifications {
         } else if !client.enabled(ctx) {
             return None;
         }
-        let kind = match client {
-            Client::WeChat => BannerKind::WeChat,
-            Client::QQ => BannerKind::QQ,
-            Client::Telegram => BannerKind::Telegram,
-            Client::WeCom => BannerKind::WeCom,
-            Client::DingTalk => BannerKind::DingTalk,
-            Client::Feishu => BannerKind::Feishu,
-            Client::Other => BannerKind::Other,
-        };
         let details = entry.stamp.is_some() && ctx.on("messages") && self.policy.messages;
         Some(Banner {
             arrived: self.inbox.preview_at()?,
             page: Page::Notifications,
             id: entry.id.into(),
-            kind,
+            kind: client.banner_kind(),
             app_id: entry.app.id.clone(),
             window: entry.window,
             app: entry.app.name.clone(),
@@ -85,11 +91,8 @@ impl Notifications {
         match action {
             BannerAction::Hover(value) => self.inbox.hover(value, Instant::now()),
             BannerAction::Open => {
-                let effects = self.open_banner(ctx, id);
-                if self.opening == Some(id) {
-                    self.inbox.retire_preview(id);
-                }
-                return effects;
+                self.open_unread();
+                return vec![Effect::Open(Page::Notifications)];
             }
             BannerAction::Dismiss => self.dismiss_banner(id),
             BannerAction::Retire => {}
@@ -118,7 +121,7 @@ mod tests {
             Stamp { id: 1, created: 133_000_000_000_000_000 },
             &["Private".into(), "Sample".into()],
         );
-        let flash = Notice::from_flash(Client::WeChat, 3, 6, message.at);
+        let flash = Notice::from_flash(Client::WeChat, 3, 6, message.at());
         let now = Instant::now();
         notices.inbox.push(message, &notices.policy, now, false);
         notices.inbox.push(flash, &notices.policy, now, false);

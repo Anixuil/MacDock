@@ -1,7 +1,8 @@
 //! 标题、图标、计数和播放状态分别过渡。歌词和未读数刷新不会重新播放封面或容器动画。
+mod weather;
 use super::{
     fit_text, fraction, gfx,
-    layout::{Metrics, LABEL_X},
+    layout::{Metrics, LABEL_X, STATUS_PAD},
     surface::{color, Ink, Rgb},
     Arc, Controls, Font, Frame, Hero, Instant, Mask, Page, Part, Pixmap, PixmapMut, Span, Spring, Summary,
     BAR, HEIGHT, RECT,
@@ -204,10 +205,8 @@ impl Badge {
         let Some(preview) = data.compact.preview.as_ref() else {
             return (data.attention || data.unread > 0).then_some(Self::Point);
         };
-        let count = match preview.count {
-            0 => return None,
-            1..=99 => preview.count.to_string(),
-            _ => "99+".to_owned(),
+        let Some(count) = preview.count_label() else {
+            return preview.unknown.then_some(Self::Point);
         };
         Label::new(
             count,
@@ -231,7 +230,7 @@ impl Badge {
 #[derive(Default)]
 pub(super) struct Content {
     metrics: Metrics,
-    clock: Option<Label>,
+    weather: weather::Weather,
     mark: Fade<Mark>,
     caption: Fade<Label>,
     badge: Fade<Badge>,
@@ -247,23 +246,18 @@ pub(super) struct Content {
 }
 
 impl Content {
-    /// 只有时钟文字或字号变化才重做字形。未读数量的变化不挪动时间和按钮。
-    pub fn measure(&mut self, data: &Summary, dpi: f32, at: Instant, instant: bool) {
+    /// 未读和活动优先占用顶栏。空闲入口与消息计数都按实际字形宽度排版。
+    pub fn measure(&mut self, data: &Summary, dpi: f32, dark_text: bool, engaged: bool, at: Instant, instant: bool) {
         let idle = data.primary.is_none();
         let preview = data.compact.preview.is_some();
-        let font = Font {
-            face: gfx::ui_face(),
-            px: ((if idle { 14. } else { 12. }) * dpi).round().max(1.) as i32,
-            weight: if idle { 600 } else { 500 },
-        };
-        if self
-            .clock
-            .as_ref()
-            .is_none_or(|c| c.text != data.compact.clock || c.font != font)
-        {
-            self.clock = Label::new(data.compact.clock.clone(), font);
-        }
+        let music = data.primary.as_ref().is_some_and(|a| a.page == Page::Music);
+        let notice = preview && data.primary.as_ref().is_some_and(|a| a.page == Page::Notifications);
         let badge = Badge::new(data, dpi);
+        let weather = if idle && badge.is_none() {
+            self.weather.measure(data, dpi, dark_text)
+        } else {
+            None
+        };
         let count = badge.as_ref().map_or(0., |b| b.width(dpi));
         self.badge.change(
             badge,
@@ -271,13 +265,18 @@ impl Content {
             instant || self.last.is_none() || preview || self.metrics.preview,
         );
         self.metrics = Metrics {
-            clock: self.clock.as_ref().map_or(0., |l| l.pixels.width() as f32 / dpi),
             count,
             idle,
             preview,
-            wave: data.primary.as_ref().is_some_and(|a| a.page == Page::Music) && data.cover.is_some(),
+            notice,
+            status: data.notice_status().is_some(),
+            icon_only: data.compact.preview.as_ref().is_some_and(|p| p.icon_only),
+            engaged,
+            music,
+            wave: music && data.cover.is_some(),
             offline: data.compact.offline,
             low_battery: data.compact.low_battery,
+            weather,
         };
     }
 
@@ -290,8 +289,20 @@ impl Content {
         self.metrics.preferred_width(data, text)
     }
 
-    pub fn controls(&self, data: &Summary, width: f32, height: f32) -> Controls {
-        Controls::for_frame(data, width, height, self.metrics.clock)
+    pub fn notice_width(&self) -> Option<f32> {
+        self.metrics.notice_width()
+    }
+
+    pub fn weather_width(&self) -> Option<f32> {
+        self.metrics.weather_width()
+    }
+
+    pub fn controls(&self, width: f32, height: f32) -> Controls {
+        // 字形不可用或标题被裁掉时，不向鼠标、键盘和读屏发布隐藏操作。
+        if self.metrics.status && self.caption.target.is_none() {
+            return Controls::default();
+        }
+        self.metrics.controls(width, height)
     }
 
     pub fn prepare(
@@ -308,7 +319,7 @@ impl Content {
         let instant = instant || self.last.is_none();
         let page = data.primary.as_ref().map(|item| item.page);
         let music = page == Some(Page::Music);
-        let controls = self.controls(data, width, HEIGHT);
+        let controls = self.metrics.controls(width, HEIGHT);
         let row = self.metrics.place(
             Span {
                 center: width * 0.5,
@@ -316,7 +327,11 @@ impl Content {
             },
             controls,
         );
-        let capped = fit_text(title, font, (row.title_end - LABEL_X) * dpi);
+        let start = controls.status_offset.map_or(LABEL_X, |offset| offset + STATUS_PAD);
+        let mut capped = fit_text(title, font, (row.title_end - start) * dpi);
+        if self.metrics.status && capped.trim() == "…" {
+            capped.clear();
+        }
         self.track = data
             .track_title
             .as_ref()
@@ -357,6 +372,8 @@ impl Content {
         {
             self.caption = Fade::default();
         }
+        // 同一倒计时每秒直接换字，避免整行从透明重新淡入。
+        let countdown_tick = page == Some(Page::Countdown) && self.page == page;
         self.page = page;
         if replace_now {
             self.caption.finish();
@@ -367,7 +384,7 @@ impl Content {
             .as_ref()
             .is_none_or(|old| old.text != capped || old.font != font)
         {
-            self.caption.change(Label::new(capped, font), at, replace_now);
+            self.caption.change(Label::new(capped, font), at, replace_now || countdown_tick);
         }
         let expanded = music && data.music_open;
         let ms = if instant { 0. } else { STYLE_MS };
@@ -431,7 +448,7 @@ impl Content {
 
     /// 当前轮廓实际能展示来源图标时，主体才可以打开活动或消息。
     pub fn source_visible(&self, frame: Frame, controls: Controls) -> bool {
-        frame.height >= 20. && frame.span.width >= 44.
+        frame.height >= 20. && (frame.span.width >= 44. || self.metrics.notice)
             && self.metrics.place(frame.span, controls).mark
     }
 
@@ -526,20 +543,18 @@ impl Content {
         let width = frame.span.width;
         let left = frame.span.left();
         let row = self.metrics.place(frame.span, controls);
-        if width < 44. || (!row.mark && row.clock.is_none()) {
+        let weather = self.metrics.idle && self.metrics.count == 0.;
+        if (width < 44. && !self.metrics.notice && !weather)
+            || (!row.mark && row.idle_center.is_none() && row.temperature.is_none())
+        {
             canvas.dot(frame.span.center, MID, 3.4, ink.marker, show);
             return;
         }
-        let alpha = show * fraction(width, 38., 63.);
-        if let (Some(x), Some(label)) = (row.clock, &self.clock) {
-            label.paint(
-                canvas.pm,
-                x * dpi,
-                MID * dpi,
-                (x + self.metrics.clock + 1.) * dpi,
-                ink.text,
-                alpha * if self.metrics.idle { 1. } else { 0.88 },
-            );
+        let alpha = if self.metrics.notice || weather { show } else { show * fraction(width, 38., 63.) };
+        if weather {
+            self.weather.paint(&mut canvas, &row, fraction(frame.height, 16., 22.));
+        } else if let Some(center) = row.idle_center {
+            canvas.message(center, alpha);
         }
         canvas.controls(controls, frame.span.right(), hot, self.wave.target() > 0., alpha);
         if row.offline.is_some() || row.low_battery.is_some() {
@@ -561,18 +576,32 @@ impl Content {
         // 留出曲名飞离的距离后再显示“正在播放”。没有共享图层时也先淡出原标签。
         let compact = 1. - fraction(entry, 0., 0.53);
         let status = fraction(entry, 0.46, 1.);
-        let first = left + 16.;
+        // 只放得下来源时使图标居中，保留可打开列表的单一点击区。
+        let first = if self.metrics.notice && row.badge_end.is_none() && self.metrics.count > 0. {
+            frame.span.center
+        } else {
+            left + 16.
+        };
         if compact > 0. {
             for (mark, weight) in self.mark.samples() {
                 if !mask.cover || self.page != Some(Page::Music) || !matches!(mark, Mark::Art(_)) {
-                    canvas.mark(mark, frame, alpha * weight * compact);
+                    canvas.mark(mark, first, alpha * weight * compact);
                 }
             }
         }
         if let Some(right) = row.wave_end {
             canvas.wave(right, alpha);
         }
-        let x = (left + LABEL_X) * dpi;
+        let start = if let Some(offset) = controls.status_offset {
+            let split = left + offset;
+            canvas.status(split, row.title_end + STATUS_PAD, hot == Some(Part::Status), alpha);
+            split + STATUS_PAD
+        } else if self.metrics.status {
+            return;
+        } else {
+            left + LABEL_X
+        };
+        let x = start * dpi;
         let end = row.title_end * dpi;
         if status > 0. {
             let a = alpha * status;
@@ -584,6 +613,7 @@ impl Content {
             }
         }
         if compact > 0. && (!mask.title || self.page != Some(Page::Music)) {
+            let visibility = if self.metrics.notice { 1. } else { fraction(width, 75., 103.) };
             for (label, weight) in self.caption.samples() {
                 label.paint(
                     canvas.pm,
@@ -591,7 +621,7 @@ impl Content {
                     MID * dpi,
                     end,
                     ink.text,
-                    alpha * weight * fraction(width, 75., 103.) * compact,
+                    alpha * weight * visibility * compact,
                 );
             }
         }
@@ -630,6 +660,21 @@ struct Canvas<'a, 'b> {
 }
 
 impl Canvas<'_, '_> {
+    /// 分隔线与轻微悬停底色提示两个独立操作，使用现有主题的文字色以适配高对比模式。
+    fn status(&mut self, left: f32, right: f32, hot: bool, a: f32) {
+        if hot {
+            if let Some(area) = gfx::rrect(left + 2., MID - 9., right - left - 4., 18., 8.) {
+                let mut pen = Paint::default();
+                pen.set_color(color(self.ink.text, 26. * a));
+                self.pm.fill_path(&area, &pen, FillRule::Winding, self.tf, None);
+            }
+        }
+        let mut divider = PathBuilder::new();
+        divider.move_to(left, MID - 6.);
+        divider.line_to(left, MID + 6.);
+        self.lines(divider, 1., self.ink.text, 0.36 * a);
+    }
+
     fn dot(&mut self, x: f32, y: f32, r: f32, ink: Rgb, opacity: f32) {
         if opacity <= 0.001 {
             return;
@@ -762,8 +807,7 @@ impl Canvas<'_, '_> {
         self.lines(line, 1.35, self.ink.surface, a);
     }
 
-    fn mark(&mut self, mark: &Mark, frame: Frame, opacity: f32) {
-        let x = frame.span.left() + 16.;
+    fn mark(&mut self, mark: &Mark, x: f32, opacity: f32) {
         let ink = self.ink;
         match mark {
             Mark::Music => self.wave(x + 8., opacity),

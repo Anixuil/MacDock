@@ -23,6 +23,7 @@ pub(super) enum Role {
     Button,
     Quota,
     Track,
+    Weather,
     Seek,
     Image,
     Progress,
@@ -76,6 +77,8 @@ fn fingerprint(row: &Row) -> u64 {
         Row::Toggle { id, title, on } => token((id, title, on)),
         Row::Buttons(entries) => token(entries),
         Row::NowPlaying(card) => token((card.key, card.playing, card.buttons)),
+        Row::Weather(card) => token((&card.place, &card.checked, card.now.code, card.now.is_day,
+            card.now.temperature.to_bits(), card.now.stale)),
         Row::Timeline { track, seek, .. } => token((track, seek)),
         Row::Quotas(items) => token(
             items
@@ -214,6 +217,7 @@ pub(super) fn identities(v: &View) -> (Vec<Identity>, u64) {
                 (key, key.1, false)
             }
             Row::NowPlaying(card) => (Key(Role::Track, card.key), part, false),
+            Row::Weather(_) => (Key(Role::Weather, part), part, false),
             Row::Timeline { track, .. } => (Key(Role::Seek, u64::from(*track)), part, false),
             Row::Quotas(_) => (Key(Role::Quota, part), part, false),
             Row::BatteryHistory(_) => (Key(Role::History, 0), 0, false),

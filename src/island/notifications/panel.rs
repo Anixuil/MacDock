@@ -151,7 +151,7 @@ impl Notifications {
         }
     }
 
-    fn display(&self, ctx: &Context<'_>, item: &Notice) -> bool {
+    pub(super) fn display(&self, ctx: &Context<'_>, item: &Notice) -> bool {
         if item.dismissed {
             return false;
         }
@@ -194,7 +194,7 @@ impl Notifications {
     }
 
     fn list(&self, ctx: &Context<'_>) -> Vec<Row> {
-        let entries = self.filtered(ctx);
+        let mut entries = self.filtered(ctx);
         let mut actions = vec![(SEARCH, t("Search")), (SETTINGS, t("Settings"))];
         if let Some(first) = entries.first() {
             actions.push((MARK, t("Mark seen")));
@@ -242,6 +242,8 @@ impl Notifications {
             }
             return rows;
         }
+        // 列表与常驻图标按事件时间选最新来源。批量忽略仍以接收顺序截断，避免误删迟到项。
+        entries.sort_by_key(|item| std::cmp::Reverse(item.created));
         let mut groups = BTreeSet::new();
         for entry in &entries {
             let group = entry.app.group();
@@ -249,7 +251,7 @@ impl Notifications {
                 continue;
             }
             let body = entry.description(self.permitted(ctx) && self.policy.messages, 88);
-            let detail = format!("{} · {body}", elapsed(entry.at));
+            let detail = format!("{} · {body}", elapsed(entry.at()));
             if self.group.is_none() {
                 let group_count = entries.iter().filter(|e| e.app.group() == group).count();
                 if group_count > 1 {
@@ -284,7 +286,7 @@ impl Notifications {
             rows.push(Row::text(t("Notification no longer available")));
             return rows;
         };
-        rows.push(Row::heading(format!("{} · {}", item.app.name, elapsed(item.at))));
+        rows.push(Row::heading(format!("{} · {}", item.app.name, elapsed(item.at()))));
         if self.permitted(ctx) && self.policy.messages && (!item.title.is_empty() || !item.body.is_empty()) {
             text(&mut rows, &item.title);
             text(&mut rows, &item.body);
@@ -548,18 +550,12 @@ impl Notifications {
             return Vec::new();
         };
         if self.client(ctx).is_some_and(|client| client.open(&item)) {
+            self.focus.begin(&item, std::time::Instant::now());
             self.opening = Some(id);
             vec![Effect::Refresh]
         } else {
             vec![Effect::Toast(t("The source window is no longer available").into())]
         }
-    }
-
-    pub(super) fn open_banner(&mut self, ctx: &Context<'_>, id: u32) -> Vec<Effect> {
-        if self.inbox.preview().is_none_or(|n| n.id != id) {
-            return Vec::new();
-        }
-        self.open_app(ctx, id)
     }
 
     pub(super) fn dismiss_banner(&mut self, id: u32) {
@@ -679,9 +675,8 @@ impl Notifications {
             Action::Click(_) if id & !MASK == READ => {
                 if self.inbox.by_id(value).is_some_and(|n| self.display(ctx, n)) {
                     self.screen = Screen::Reader(value);
-                    // Inspecting the candidate username does not confirm an
-                    // external handoff. Only mark this toast on Shell success.
-                    if self.chat_target(ctx, value).is_none() { self.inbox.mark(value); }
+                    // 点开详情即视作本地已读。跳转 Telegram 公开会话仍须另行确认。
+                    self.inbox.mark(value);
                 }
             }
             Action::Click(_) if id & !MASK == DELETE && self.screen == Screen::Reader(value) => {
@@ -752,6 +747,52 @@ mod tests {
                 .find(|(id, _)| id & !MASK == DISMISS_ALL)
                 .map(|(id, _)| Action::Click(id))
         })
+    }
+
+    #[test]
+    fn opening_an_unread_group_keeps_its_messages_until_an_individual_row_is_read() {
+        let settings = json!({
+            "notifications":true, "notice_connected":true, "messages":true, "notice_qq":true, "wechat":true
+        });
+        let ctx = context(&settings);
+        let mut notices = Notifications::unread_fixture(&settings);
+        notices.open_unread();
+        let rows = notices.list(&ctx);
+        let ids = rows.iter().filter_map(|row| match row {
+            Row::Item { id, .. } => Some(*id),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(ids.len(), 2);
+        assert_eq!(ids[0] & !MASK, READ);
+        assert_eq!(ids[1] & !MASK, GROUP);
+        notices.handle(&ctx, Action::Click(ids[1]));
+        let grouped = notices.unread_summary(&ctx).unwrap();
+        assert_eq!((grouped.count, grouped.unknown), (2, true));
+        let id = notices.filtered(&ctx)[0].id;
+        notices.handle(&ctx, Action::Click(READ | id));
+        assert_eq!(notices.screen, Screen::Reader(id));
+        assert!(!notices.inbox.by_id(id).unwrap().unread);
+        let remaining = notices.unread_summary(&ctx).unwrap();
+        assert_eq!((remaining.count, remaining.unknown), (1, true));
+        assert!(notices.clients.is_none());
+    }
+
+    #[test]
+    fn unread_list_shows_the_latest_created_message_before_late_deliveries() {
+        let settings = json!({"notifications":true,"notice_connected":true,"messages":true});
+        let ctx = context(&settings);
+        let mut notices = Notifications::default();
+        notices.access = Access::Allowed;
+        notices.policy = Policy::read(&ctx);
+        let newest = add(&mut notices, "first.app", "Newer", 4);
+        let delayed = add(&mut notices, "second.app", "Older", 2);
+        notices.open_unread();
+        let ids = notices.list(&ctx).into_iter().filter_map(|row| match row {
+            Row::Item { id, .. } => Some(id),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(ids, vec![READ | newest, READ | delayed]);
+        assert_eq!(notices.unread_summary(&ctx).unwrap().id, u64::from(newest));
     }
 
     #[test]
@@ -852,11 +893,15 @@ mod tests {
         notices.policy = Policy::read(&ctx);
         let first = add(&mut notices, "one.app", "First", 1);
         let current = add(&mut notices, "one.app", "Second", 2);
-        assert!(notices.open_banner(&ctx, first).is_empty());
+        let open = crate::island::api::BannerAction::Open;
+        assert!(notices.handle_banner(&ctx, first.into(), open).is_empty());
         assert!(notices.clients.is_none());
         notices.dismiss_banner(first);
         assert_eq!(notices.inbox.unread(), 2);
-        notices.dismiss_banner(current);
+        let effects = notices.handle_banner(&ctx, current.into(), open);
+        assert!(matches!(effects.as_slice(), [Effect::Open(Page::Notifications)]));
+        assert!(notices.filter == Filter::Unread);
+        assert_eq!(notices.inbox.unread(), 2);
         assert!(notices.inbox.preview().is_none());
         assert!(notices.inbox.by_id(first).unwrap().unread);
         assert!(notices.clients.is_none());

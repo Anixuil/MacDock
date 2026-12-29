@@ -106,7 +106,7 @@ impl EditWidgets {
     fn fields(kind: &str) -> &'static [(&'static str, &'static str)] {
         match kind {
             "countdown" => &[("Label", "Christmas"), ("Date", "MM-DD or YYYY-MM-DD")],
-            "weather" => &[("City", "e.g. Jakarta")],
+            "weather" => &[("City (leave blank for current location)", "Current location")],
             _ => &[],
         }
     }
@@ -199,7 +199,8 @@ impl EditWidgets {
             let name = t(widget_cfg::kind_name(&tile.kind));
             let sub = match tile.kind.as_str() {
                 "countdown" if !tile.text.trim().is_empty() => tile.text.trim().to_string(),
-                "weather" if !tile.text.trim().is_empty() => tile.text.trim().to_string(),
+                "weather" if tile.text.trim().is_empty() => t("Auto").to_string(),
+                "weather" => tile.text.trim().to_string(),
                 _ => String::new(),
             };
             let nx = x + INSET + 18.0;

@@ -374,7 +374,7 @@ impl Settings {
                     0 => {
                         rows.push(Row::heading(t("Preview your menu bar")));
                         rows.push(Row::text(t(
-                            "Click the capsule to show the clock. Select ··· for tools.",
+                            "Click to see unread notifications or, if there are none, the weather. Select ··· for tools.",
                         )));
                         appearance(&mut rows, v, false);
                     }

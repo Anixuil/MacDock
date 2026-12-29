@@ -83,8 +83,7 @@ fn native_menu_bar_uses_actual_content_width_and_dpi() {
         ("msedge.exe", 720., 1.25, false),
         ("msedge.exe", 640., 2., false),
     ] {
-        let mut model = state::summarize(&settings, &activities(), false);
-        model.compact.clock = "22:08".into();
+        let model = state::summarize(&settings, &activities(), false);
         let (pixels, zone) = MenuBar::island_preview(model, dpi, width, app, light);
         assert_eq!(pixels.height(), (dpi * 30.).round() as u32);
         if width >= 1240. {
@@ -204,17 +203,147 @@ fn sample_panel(page: Page, step: usize, dpi: f32) -> Pixmap {
             .collect();
         v.rows = vec![Row::progress("电脑 · 82%", 0.82), Row::BatteryHistory(samples)];
     }
-    let mut body = IslandPanel::new(Rc::new(RefCell::new(v)));
+    panel_snapshot(v, dpi)
+}
+
+fn panel_snapshot(view: View, dpi: f32) -> Pixmap {
+    let mut body = IslandPanel::new(Rc::new(RefCell::new(view)));
     let (w, h, buf) = flyout::snapshot(&mut body, dpi);
     Pixmap::from_vec(buf, tiny_skia::IntSize::from_wh(w, h).unwrap()).unwrap()
+}
+
+/// 对照真实的未读列表和天气首屏。只提供合成数据，不启动通知监听、定位或网络请求。
+#[test]
+fn unread_and_weather_entry_snapshots() {
+    use super::{
+        api::{Context, Module},
+        banner::Inline,
+        notifications::Notifications,
+        settings::PreviewMode,
+        strip::{Space, Strip},
+    };
+    let export = std::env::var_os("MACDOCK_ISLAND_CAPTURE_DIR").is_some_and(|dir| !dir.is_empty());
+    if export {
+        crate::i18n::set("zh-CN");
+        crate::gfx::load_fonts();
+    }
+    let dpi = 1.5;
+    let mut settings = Settings::default();
+    settings.values = serde_json::json!({
+        "enabled": true, "guide": "completed", "look": "dark", "motion_off": true,
+        "notifications": true, "notice_connected": true, "messages": true, "notice_qq": true,
+        "wechat": true, "weather": true, "calendar_city": "杭州"
+    });
+    let ctx = Context {
+        host: 0, window: 0, page: Some(Page::Notifications), settings: &settings.values,
+        enabled: true, quiet: false, typing: false, visible: true, foreground: 0,
+    };
+    let mut notices = Notifications::unread_fixture(ctx.settings);
+    notices.open_unread();
+    let unread = notices.unread_summary(&ctx).unwrap();
+    assert_eq!((unread.count, unread.unknown), (2, true));
+    let mut scenes = Vec::new();
+    for page in [Page::Notifications, Page::CurrentWeather] {
+        let mut view = View::new(page, Opening::Manual, false);
+        view.options = settings.values.clone();
+        view.tools = state::tool_order(&settings.values);
+        let mut model = state::summarize(&settings, &[], true);
+        view.rows = if page == Page::Notifications {
+            Inline::default().present_unread(&mut model, &unread, None, PreviewMode::Icon, || None);
+            notices.rows(&ctx, page)
+        } else {
+            let rows = super::calendar::sample_weather_rows();
+            let Some(Row::Weather(card)) = rows.first() else { panic!("missing weather") };
+            model.compact.weather = Some(card.now.clone());
+            rows
+        };
+        let panel = panel_snapshot(view, dpi);
+        assert!(panel.width() > 400 && panel.height() > 150);
+        let mut top = Pixmap::new(panel.width(), (30. * dpi) as u32).unwrap();
+        top.fill(Color::from_rgba8(0x40, 0x30, 0x28, 255));
+        let width = top.width() as f32 / dpi;
+        let mut strip = Strip::default();
+        strip.update(Some(model));
+        strip.prepare(&top, Space { screen: width, left: 0., right: width }, dpi, false, true);
+        assert!(strip.paint(&mut top.as_mut()).is_some());
+        scenes.push((top, panel));
+    }
+    if export {
+        let width = scenes.iter().map(|(top, _)| top.width()).sum();
+        let height = scenes.iter().map(|(top, panel)| top.height() + panel.height()).max().unwrap();
+        let mut image = Pixmap::new(width, height).unwrap();
+        image.fill(Color::from_rgba8(0x40, 0x30, 0x28, 255));
+        let mut x = 0;
+        for (top, panel) in scenes {
+            for (y, pixels) in [(0, &top), (top.height() as i32, &panel)] {
+                image.draw_pixmap(x, y, pixels.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+            }
+            x += top.width() as i32;
+        }
+        save("unread-weather.png", &image);
+    }
+}
+
+/// 对照不同天气、昼夜和主题，使用同一条原生绘制路径，不读设备位置。
+#[test]
+fn weather_panels_show_actual_temperature_and_keep_controls_below_the_card() {
+    let export = std::env::var_os("MACDOCK_ISLAND_CAPTURE_DIR").is_some_and(|v| !v.is_empty());
+    if export {
+        crate::i18n::set("zh-CN");
+        crate::gfx::load_fonts();
+    }
+    let mut scenes = Vec::new();
+    for (code, day, light, temp, place, stamp) in [
+        (1, true, false, 24., "杭州", "14:30"),
+        (0, false, false, 16., "上海", "22:15"),
+        (63, true, true, 9., "成都", "11:45"),
+        (73, false, false, -12., "哈尔滨", "18:30"),
+    ] {
+        let mut view = View::new(Page::CurrentWeather, Opening::Manual, false);
+        view.options = serde_json::json!({
+            "look": if light { "light" } else { "dark" },
+            "motion_off": true, "enabled": true, "weather":true,
+        });
+        view.rows = super::calendar::sample_weather_rows();
+        let Row::Weather(card) = &mut view.rows[0] else { panic!("expected weather card") };
+        card.place = place.into();
+        card.checked = format!("2026-12-28 {stamp}");
+        card.now.code = Some(code);
+        card.now.is_day = day;
+        card.now.temperature = temp;
+        card.now.condition = super::calendar::describe_weather(Some(code)).into();
+        if code == 0 {
+            assert_eq!(card.now.condition, crate::i18n::t("Clear sky"));
+        }
+        card.low = Some(temp - 4.);
+        card.high = Some(temp + 3.);
+        card.feels = format!("{:.1} °C", temp - 1.);
+        card.precipitation = if code == 63 { "4.2 mm".into() } else { "0.0 mm".into() };
+        let image = panel_snapshot(view, 1.25);
+        assert!((350..=480).contains(&image.height()));
+        scenes.push(image);
+    }
+    let (w, h) = (scenes[0].width(), scenes[0].height());
+    for scene in &scenes[1..] {
+        assert_eq!((scene.width(), scene.height()), (w, h));
+        assert!(scenes[0].data() != scene.data());
+    }
+    if export {
+        let mut matrix = Pixmap::new(2 * w, 2 * h).unwrap();
+        for (index, image) in scenes.iter().enumerate() {
+            matrix.draw_pixmap(
+                (index % 2) as i32 * w as i32, (index / 2) as i32 * h as i32,
+                image.as_ref(), &PixmapPaint::default(), Transform::identity(), None,
+            );
+        }
+        save("weather-panels.png", &matrix);
+    }
 }
 
 fn band(active: &[Activity], open: bool, dpi: f64) -> Pixmap {
     let mut s = Settings::default();
     s.values = serde_json::json!({"look":"dark"});
-    let mut model = state::summarize(&s, active, open);
-    model.compact.clock = "22:08".into();
-    model.compact.expanded = active.is_empty();
+    let model = state::summarize(&s, active, open);
     let (bar, _) = MenuBar::island_preview(model, dpi, 1560., "ChatGPT", false);
     let mut canvas = Pixmap::new(bar.width(), bar.height()).unwrap();
     let width = canvas.width() as f32;

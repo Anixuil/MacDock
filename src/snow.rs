@@ -168,7 +168,7 @@ fn follows_weather_or_manual_override() {
 
 pub fn sync(cfg: &crate::config::Config) -> bool {
     thread_local! {
-        static CITY: std::cell::RefCell<(u32, String)> = std::cell::RefCell::new((u32::MAX, String::new()));
+        static CITY: std::cell::RefCell<(u32, Option<String>)> = std::cell::RefCell::new((u32::MAX, None));
     }
     let reading = if cfg.precipitation == "weather" && !cfg.reduce_motion {
         CITY.with(|cache| {
@@ -176,10 +176,12 @@ pub fn sync(cfg: &crate::config::Config) -> bool {
             let generation = crate::widget_cfg::saves();
             if slot.0 != generation {
                 let city = crate::widget_cfg::WidgetCfg::load().tiles.into_iter()
-                    .find(|t| t.kind == "weather" && !t.text.trim().is_empty()).map(|t| t.text).unwrap_or_default();
+                    .find(|t| t.kind == "weather").map(|t| t.text);
                 *slot = (generation, city);
             }
-            crate::widget_data::weather(&slot.1).0.and_then(Result::ok).map(|w| (w.code,w.precip,w.wind_x,w.day,w.dusk))
+            // No weather widget means no permission to start a location lookup.
+            let city = slot.1.as_deref()?;
+            crate::widget_data::weather(city).0.and_then(Result::ok).map(|w| (w.code,w.precip,w.wind_x,w.day,w.dusk))
         })
     } else { None };
     let code = reading.map(|r| r.0);

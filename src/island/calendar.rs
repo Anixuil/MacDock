@@ -1,5 +1,5 @@
 //! Native calendar, weather and work reminders. All network access is guarded
-//! by the weather permission and a manually selected city.
+//! by the weather permission and an explicit city or current-location choice.
 mod clock;
 mod dates;
 mod schedule;
@@ -7,7 +7,7 @@ mod text;
 mod weather;
 
 use super::{
-    api::{Action, Activity, Context, Effect, InputKind, Module, Page, Row},
+    api::{Action, Activity, Context, Effect, InputKind, Module, Page, Row, WeatherNow},
     tools::Day,
 };
 use crate::i18n::t;
@@ -18,6 +18,10 @@ use std::{cell::RefCell, rc::Rc};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
 pub(crate) use text::translation;
+#[cfg(test)]
+pub(crate) use weather::tests::sample_weather_rows;
+#[cfg(test)]
+pub(in crate::island) use weather::describe as describe_weather;
 
 thread_local! {
     // Flyouts and agenda are rendered on the same UI thread. Keep a single
@@ -72,6 +76,16 @@ pub(crate) struct Calendar {
 }
 
 impl Calendar {
+    /// 顶栏直接读取天气模块的当前快照，不在绘制阶段另行定位或请求预报。
+    pub(in crate::island) fn strip_weather(&self, ctx: &Context<'_>) -> Option<WeatherNow> {
+        self.forecast.strip_weather(ctx)
+    }
+
+    /// 仅在已经选定地点、允许展示且还没有可用实况时预留温度位置。
+    pub(in crate::island) fn strip_weather_pending(&self, ctx: &Context<'_>) -> bool {
+        self.forecast.strip_weather_pending(ctx)
+    }
+
     fn sync_dates(&mut self, ctx: &Context) -> bool {
         let enabled = ctx.on(MARK_ENABLED);
         let cn = enabled && ctx.on(CN);
@@ -581,11 +595,15 @@ impl Module for Calendar {
             return Vec::new();
         }
         match page {
-            Page::Weather => {
-                let mut rows = Vec::new();
-                if !self.clock.rows(ctx, &mut rows) {
-                    self.forecast.rows(ctx, &mut rows);
+            Page::CurrentWeather | Page::Weather => {
+                // 灵动岛只展示实况。完整工具中的时区选择器仍独占子页。
+                let mut clocks = Vec::new();
+                if page == Page::Weather && self.clock.rows(ctx, &mut clocks) {
+                    return clocks;
                 }
+                let mut rows = Vec::new();
+                self.forecast.rows(ctx, page, &mut rows);
+                rows.extend(clocks);
                 rows
             }
             Page::Calendar => self.month_rows(ctx),
@@ -599,7 +617,7 @@ impl Module for Calendar {
         }
         match page {
             Page::Weather if clock::handles(&action) => self.clock.act(ctx, action),
-            Page::Weather => self.forecast.act(ctx, action),
+            Page::CurrentWeather | Page::Weather => self.forecast.act(ctx, action),
             Page::Calendar => self.month_action(ctx, action),
             Page::Countdown => self.work_action(ctx, action),
             _ => vec![],

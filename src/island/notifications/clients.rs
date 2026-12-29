@@ -1,11 +1,13 @@
 //! A shell flash can identify a window and its process, never a sender.
 //! Notification text and launch arguments are never used as targets.
 use super::super::api::wake;
-use super::inbox::{App, Client, Notice};
+use super::focus::{Source, Window};
+use super::inbox::{windows_time_now, App, Client, Notice};
 use super::telegram;
 use crate::{shell, tray, wechat};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread;
+use std::time::Instant;
 use windows::core::{HSTRING, PCWSTR};
 use windows::ApplicationModel::AppInfo;
 use windows::Win32::Foundation::HWND;
@@ -22,12 +24,13 @@ pub(super) const ACTIVATE_FULL: u32 = 0x8004;
 pub(super) const DESTROY: u32 = 2;
 
 enum Task {
-    Shell {
-        code: u32,
+    Flash {
         hwnd: isize,
         pid: u32,
-        at: i64,
+        created: i64,
+        observed: Instant,
     },
+    Foreground(Source),
     Open {
         id: u32,
         app: App,
@@ -39,7 +42,7 @@ enum Task {
 
 pub(super) enum Update {
     Flash(Notice),
-    Seen(Client, u32),
+    Seen(Source),
     Window(u32, isize, u32),
     WeChat(u32, wechat::Session),
     Ambiguous(u32),
@@ -210,18 +213,16 @@ impl Clients {
                 let initialized = unsafe { RoInitialize(RO_INIT_MULTITHREADED).is_ok() };
                 while let Ok(task) = tasks.recv() {
                     let event = match task {
-                        Task::Shell { code, hwnd, pid, at } => {
+                        Task::Flash { hwnd, pid, created, observed } => {
                             let Some(client) = identify(hwnd, pid) else {
                                 continue;
                             };
-                            match code {
-                                FLASH if Client::IM.contains(&client) => {
-                                    Update::Flash(Notice::from_flash(client, hwnd, pid, at))
-                                }
-                                ACTIVATE | ACTIVATE_FULL => Update::Seen(client, pid),
-                                _ => continue,
+                            if !Client::IM.contains(&client) {
+                                continue;
                             }
+                            Update::Flash(Notice::from_shell_event(client, hwnd, pid, created, observed))
                         }
+                        Task::Foreground(source) => Update::Seen(source.identify(initialized)),
                         Task::Open { id, app, window } => resolve(id, &app, window, initialized),
                         Task::Telegram(request) => Update::Telegram(request.token, request.open(initialized)),
                         Task::Settings => {
@@ -244,17 +245,21 @@ impl Clients {
         Some(Self { tx, updates })
     }
 
-    pub(super) fn event(&self, code: u32, hwnd: isize) {
-        if hwnd == 0 || !matches!(code, FLASH | ACTIVATE | ACTIVATE_FULL) {
+    pub(super) fn flash(&self, hwnd: isize) {
+        if hwnd == 0 {
             return;
         }
         let pid = shell::window_pid(HWND(hwnd as _));
-        let _ = self.tx.try_send(Task::Shell {
-            code,
+        let _ = self.tx.try_send(Task::Flash {
             hwnd,
             pid,
-            at: crate::ai_usage::now(),
+            created: windows_time_now(),
+            observed: Instant::now(),
         });
+    }
+
+    pub(super) fn focus(&self, window: Window, initial: bool) -> bool {
+        self.tx.try_send(Task::Foreground(Source::new(window, initial))).is_ok()
     }
 
     pub(super) fn open(&self, notice: &Notice) -> bool {

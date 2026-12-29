@@ -7,12 +7,20 @@ use crate::i18n::t;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(super) const HISTORY_LIMIT: usize = 200;
 pub(super) const SESSION_LIMIT: usize = 20;
 const MAX_APPS: usize = 256;
-pub(super) const FLASH_DEDUP: i64 = 4;
+const TICKS_PER_SECOND: i64 = 10_000_000;
+const UNIX_EPOCH_TICKS: i64 = 116_444_736_000_000_000;
+const FLASH_DEDUP_TICKS: u64 = (4 * TICKS_PER_SECOND) as u64;
+
+/// 与 Windows 通知的 CreationTime 同一时间轴，保留同一秒内多条消息的先后顺序。
+pub(super) fn windows_time_now() -> i64 {
+    let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    UNIX_EPOCH_TICKS + (since_epoch.as_nanos() / 100) as i64
+}
 
 pub(super) fn token() -> u32 {
     static SEQ: AtomicU32 = AtomicU32::new(1);
@@ -303,7 +311,7 @@ impl Policy {
             .unwrap_or(self.sound)
     }
 
-    fn filters(&self, entry: &Notice) -> bool {
+    pub(super) fn filters(&self, entry: &Notice) -> bool {
         self.rules
             .get(&entry.app.id)
             .is_some_and(|r| r.filtered(&entry.title, &entry.body, self.messages))
@@ -321,7 +329,9 @@ pub(super) struct Notice {
     pub id: u32,
     pub app: App,
     pub stamp: Option<Stamp>,
-    pub at: i64,
+    pub created: i64,
+    /// 用本地单调时钟区别切换前后的消息，防止延迟的前台识别吞掉新到通知。
+    pub received: Instant,
     pub title: String,
     pub body: String,
     pub public_chat: Option<Username>,
@@ -332,12 +342,31 @@ pub(super) struct Notice {
     // opt-in history. A dismissal never calls the Windows notification API.
     pub dismissed: bool,
     last_flash: Option<i64>,
+    /// 已处理前生成的同一条 Windows 通知可能晚到。处理后的新消息不能并入旧记录。
+    handled_at: Option<i64>,
     // Captured once at arrival. Re-enabling history never opts an earlier
     // in-memory notification into a later snapshot.
     retained: bool,
 }
 
 impl Notice {
+    /// 过滤或忽略的记录不参与常驻提醒，也不占用未读的保留名额。
+    pub(super) fn visible_unread(&self) -> bool {
+        self.unread && !self.filtered && !self.dismissed
+    }
+
+    /// 只记录首次处理的时间，重复点击旧消息不应吞掉此后新到的通知。
+    pub(super) fn acknowledge(&mut self, at: i64) {
+        if self.unread {
+            self.unread = false;
+            self.handled_at = Some(at);
+        }
+    }
+
+    pub(super) fn at(&self) -> i64 {
+        self.created.saturating_sub(UNIX_EPOCH_TICKS) / TICKS_PER_SECOND
+    }
+
     pub(super) fn from_toast(app: App, stamp: Stamp, lines: &[String]) -> Self {
         // Validate the complete, unmodified first text node. A display title
         // that became a username through whitespace cleanup is not a target.
@@ -349,10 +378,8 @@ impl Notice {
             id: token(),
             app,
             stamp: Some(stamp),
-            at: stamp
-                .created
-                .saturating_div(10_000_000)
-                .saturating_sub(11_644_473_600),
+            created: stamp.created,
+            received: Instant::now(),
             title: lines.first().map(|s| clean(s, 240)).unwrap_or_default(),
             body: clean(
                 &lines
@@ -370,16 +397,24 @@ impl Notice {
             window: None,
             dismissed: false,
             last_flash: None,
+            handled_at: None,
             retained: false,
         }
     }
 
+    #[cfg(test)]
     pub(super) fn from_flash(client: Client, hwnd: isize, pid: u32, at: i64) -> Self {
+        Self::from_shell_event(client, hwnd, pid, UNIX_EPOCH_TICKS + at * TICKS_PER_SECOND, Instant::now())
+    }
+
+    /// 闪烁时间在主线程收到事件时记录，不使用等待后台识别进程后的时间。
+    pub(super) fn from_shell_event(client: Client, hwnd: isize, pid: u32, created: i64, received: Instant) -> Self {
         Self {
             id: token(),
             app: App::flash(client),
             stamp: None,
-            at,
+            created,
+            received,
             title: String::new(),
             body: String::new(),
             public_chat: None,
@@ -387,7 +422,8 @@ impl Notice {
             filtered: false,
             window: Some((hwnd, pid)),
             dismissed: false,
-            last_flash: Some(at),
+            last_flash: Some(created),
+            handled_at: None,
             retained: false,
         }
     }
@@ -483,8 +519,9 @@ impl Inbox {
             .map(|(_, app)| app)
     }
 
+    #[cfg(test)]
     pub(super) fn unread(&self) -> usize {
-        self.items.iter().filter(|e| e.unread && !e.filtered).count()
+        self.items.iter().filter(|e| e.visible_unread()).count()
     }
 
     pub(super) fn preview(&self) -> Option<&Notice> {
@@ -584,9 +621,12 @@ impl Inbox {
         }
     }
 
-    pub(super) fn end_flashes(&mut self, client: Client, pid: u32) {
+    /// 不要打断用户切换到应用之后才开始的新一轮闪烁。
+    pub(super) fn end_flashes(&mut self, client: Client, pid: u32, observed: Instant) {
         for item in &mut self.items {
-            if item.app.client == client && item.window.is_some_and(|(_, owner)| owner == pid) {
+            if item.received <= observed && item.app.client == client
+                && item.window.is_some_and(|(_, owner)| owner == pid)
+            {
                 item.last_flash = None;
             }
         }
@@ -603,7 +643,7 @@ impl Inbox {
             if let Some(previous) = self.items.iter_mut().find(|old| {
                 old.app.client == client
                     && old.window == incoming.window
-                    && old.last_flash.is_some_and(|last| last.abs_diff(at) < FLASH_DEDUP as u64)
+                    && old.last_flash.is_some_and(|last| last.abs_diff(at) < FLASH_DEDUP_TICKS)
             }) {
                 previous.last_flash = previous.last_flash.max(Some(at));
                 return true;
@@ -613,8 +653,10 @@ impl Inbox {
         // flash only if there is a single, recent, unambiguous counterpart.
         let mut recent = self.items.iter_mut().filter(|old| {
             old.app.client == client
-                && old.at.abs_diff(incoming.at) < FLASH_DEDUP as u64
-                && (old.stamp.is_some() || old.last_flash.is_some() && old.window.is_some())
+                && old.created.abs_diff(incoming.created) < FLASH_DEDUP_TICKS
+                && old.handled_at.is_none_or(|at| incoming.created <= at)
+                && (old.stamp.is_some()
+                    || old.window.is_some() && (old.last_flash.is_some() || old.handled_at.is_some()))
         });
         let Some(old) = recent.next() else { return false };
         if recent.next().is_some()
@@ -625,6 +667,7 @@ impl Inbox {
         }
         if old.stamp.is_none() {
             old.stamp = incoming.stamp;
+            old.created = incoming.created;
             old.app = incoming.app.clone();
             if old.dismissed {
                 return true;
@@ -663,8 +706,8 @@ impl Inbox {
             return false;
         }
         item.filtered = policy.filters(&item);
-        let show = !quiet && !item.filtered && item.at >= self.latest;
-        self.latest = self.latest.max(item.at);
+        let show = !quiet && !item.filtered && item.at() >= self.latest;
+        self.latest = self.latest.max(item.at());
         let sound = show && !policy.silent(&item);
         if show {
             self.present(&item, Duration::from_secs(policy.seconds.clamp(3, 30)), now);
@@ -677,29 +720,33 @@ impl Inbox {
         sound
     }
 
+    /// 历史限额只淘汰已处理的记录。未读即使超过限额也要能逐条打开，磁盘快照仍单独限长。
     fn enforce_limit(&mut self, client: Client) {
-        // A burst of temporary entries must not evict protected history
-        // while recording is paused, or displace it at the next write.
-        let mut counts = [0, 0];
         let max = if client == Client::Other {
             HISTORY_LIMIT
         } else {
             SESSION_LIMIT
         };
-        // A hovered click target must survive even a burst longer than the
-        // session cap. Reserve one slot rather than growing the session.
-        let pinned = self
-            .preview()
-            .filter(|item| item.app.client == client)
-            .map(|item| (item.id, item.persistent()));
+        if self.items.len() <= max {
+            return;
+        }
+        let mut pending = [0usize; 2];
+        for item in &self.items {
+            if item.app.client == client && item.visible_unread() {
+                pending[usize::from(item.persistent())] += 1;
+            }
+        }
+        let mut processed_slots = pending.map(|n| max.saturating_sub(n));
         self.items.retain(|item| {
-            if item.app.client != client || pinned.is_some_and(|(id, _)| id == item.id) {
+            if item.app.client != client || item.visible_unread() {
                 return true;
             }
-            let persistent = item.persistent();
-            let count = &mut counts[usize::from(persistent)];
-            *count += 1;
-            *count <= max - usize::from(pinned.is_some_and(|(_, saved)| saved == persistent))
+            let available = &mut processed_slots[usize::from(item.persistent())];
+            if *available == 0 {
+                return false;
+            }
+            *available -= 1;
+            true
         });
     }
 
@@ -755,7 +802,7 @@ impl Inbox {
 
     pub(super) fn mark(&mut self, id: u32) {
         if let Some(entry) = self.items.iter_mut().find(|e| e.id == id) {
-            entry.unread = false;
+            entry.acknowledge(windows_time_now());
         }
     }
 
@@ -764,9 +811,10 @@ impl Inbox {
     }
 
     pub(super) fn dismiss_matching(&mut self, matches: impl Fn(u32) -> bool) {
+        let handled_at = windows_time_now();
         for entry in &mut self.items {
             if matches(entry.id) {
-                entry.unread = false;
+                entry.acknowledge(handled_at);
                 entry.dismissed = true;
                 if !entry.persistent() {
                     entry.redact();
@@ -833,7 +881,7 @@ mod tests {
         let mut inbox = Inbox::default();
         let policy = Policy { other: true, ..wechat_policy() };
         let message = wechat_toast(2);
-        let at = message.at;
+        let at = message.at();
         inbox.push(Notice::from_flash(Client::Feishu, 2, 3, at), &policy, now, false);
         assert_eq!(inbox.burst_count(), 0);
         let first = toast(1);
@@ -858,7 +906,7 @@ mod tests {
         for flash_first in [true, false] {
             let mut inbox = Inbox::default();
             let message = wechat_toast(1);
-            let flash = Notice::from_flash(Client::WeChat, 3, 6, message.at);
+            let flash = Notice::from_flash(Client::WeChat, 3, 6, message.at());
             let (first, next) = if flash_first { (flash, message) } else { (message, flash) };
             let id = first.id;
             assert!(inbox.push(first, &policy, now, false));
@@ -879,7 +927,7 @@ mod tests {
         let policy = wechat_policy();
         let mut inbox = Inbox::default();
         let message = wechat_toast(1);
-        let at = message.at;
+        let at = message.at();
         let flash = Notice::from_flash(Client::WeChat, 3, 6, at);
         let id = flash.id;
         assert!(inbox.push(flash, &policy, now, false));
@@ -904,14 +952,14 @@ mod tests {
         let mut inbox = Inbox::default();
         let message = wechat_toast(1);
         for (hwnd, pid) in [(3, 6), (3, 7), (4, 7)] {
-            let flash = Notice::from_flash(Client::WeChat, hwnd, pid, message.at);
+            let flash = Notice::from_flash(Client::WeChat, hwnd, pid, message.at());
             assert!(inbox.push(flash, &policy, now, false));
         }
         assert!(inbox.push(message, &policy, now, false));
         assert_eq!(inbox.preview().unwrap().window, None);
         assert!(inbox.items.iter().skip(1).all(|entry| entry.body.is_empty()));
-        inbox.end_flashes(Client::WeChat, 6);
-        let next = |pid| Notice::from_flash(Client::WeChat, 3, pid, wechat_toast(1).at + 1);
+        inbox.end_flashes(Client::WeChat, 6, Instant::now());
+        let next = |pid| Notice::from_flash(Client::WeChat, 3, pid, wechat_toast(1).at() + 1);
         assert!(!inbox.push(next(7), &policy, now, false));
         assert!(inbox.push(next(6), &policy, now, false));
     }
@@ -941,7 +989,31 @@ mod tests {
     }
 
     #[test]
-    fn long_burst_cannot_evict_a_pinned_target_or_reopen_it_after_dismissal() {
+    fn session_limit_keeps_an_older_unread_before_newer_handled_records() {
+        let mut inbox = Inbox::default();
+        let now = Instant::now();
+        let policy = wechat_policy();
+        let oldest = wechat_toast(1);
+        let oldest_id = oldest.id;
+        inbox.push(oldest, &policy, now, true);
+        for n in 2..=(SESSION_LIMIT as u32 + 3) {
+            let next = wechat_toast(n);
+            let id = next.id;
+            inbox.push(next, &policy, now, true);
+            if n % 2 == 0 {
+                inbox.mark(id);
+            } else {
+                inbox.dismiss(id);
+            }
+        }
+        assert_eq!(inbox.items.len(), SESSION_LIMIT);
+        assert_eq!(inbox.unread(), 1);
+        assert!(inbox.by_id(oldest_id).unwrap().unread);
+        assert!(inbox.items.iter().all(|item| item.stamp.unwrap().id != 2));
+    }
+
+    #[test]
+    fn long_bursts_keep_all_unread_including_the_pinned_target_until_handled() {
         let now = Instant::now();
         let mut inbox = Inbox::default();
         let policy = wechat_policy();
@@ -953,9 +1025,10 @@ mod tests {
         for n in 1..=last {
             inbox.push(wechat_toast(n), &policy, now, false);
         }
-        assert_eq!(inbox.items.len(), SESSION_LIMIT);
+        assert_eq!(inbox.unread(), last as usize + 1);
         assert_eq!(inbox.preview().unwrap().id, id);
         inbox.dismiss(id);
+        assert_eq!(inbox.unread(), last as usize);
         assert_eq!(inbox.preview().unwrap().stamp.unwrap().id, last);
         inbox.hover(true, now);
         assert!(inbox.expire(now, true));

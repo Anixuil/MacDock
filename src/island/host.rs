@@ -192,6 +192,24 @@ impl App {
         }
     }
 
+    /// 菜单栏空白处和程序坞不会激活窗口，点击它们时没有 WM_ACTIVATE 失焦通知。
+    /// 在主循环补上手动面板的收起，原点击仍交给对应控件处理。
+    pub(crate) fn collapse_island_on_outside_press(&mut self) {
+        if self.island.busy || self.island.editing.is_some()
+            || !self.island.view.as_ref().is_some_and(|view| {
+                let view = view.borrow();
+                view.opening == Opening::Manual && view.page != Page::Wizard
+            })
+        {
+            return;
+        }
+        if let Some(bar) = self.bar.as_mut() {
+            bar.island.reset_pointer();
+        }
+        self.close_island_window(false, false);
+        self.sync_island();
+    }
+
     fn island_anchor(&self) -> (i32, i32, f64) {
         self.bar.as_ref().map_or_else(
             || (unsafe { GetSystemMetrics(SM_CXSCREEN) } / 2, 12, self.dock.dpi),
@@ -236,12 +254,27 @@ impl App {
         let mut summary = self.island.summary();
         let blocked = self.bar_away || self.fly.is_some() || self.island.quiet()
             || self.island.editing.is_some() || !self.island.enabled() || self.island.extra.is_some();
+        // 面板打开、正文到期或正在输入时仍保留未读标识，敏感内容只取本帧获准的短时预览。
+        let unread = if summary.is_some() && !self.island.quiet() {
+            self.island.unread_summary()
+        } else {
+            None
+        };
         let preview = if blocked { None } else { self.island.message_preview() };
-        if let (Some(model), Some(notice)) = (&mut summary, preview.as_ref()) {
+        let mode = settings::preview_mode(&self.island.settings.values);
+        if let (Some(model), Some(notice)) = (&mut summary, unread.as_ref()) {
+            let transient = preview.as_ref()
+                .filter(|b| b.page == Page::Notifications && b.id == notice.id);
+            if self.island.preview.pinned().is_some_and(|key| Some(key) != transient.map(|b| (b.page, b.id))) {
+                self.release_message();
+            }
+            self.island.preview.present_unread(model, notice, transient, mode, || {
+                self.dock.notice_icon(notice.window, &notice.app_id)
+            });
+        } else if let (Some(model), Some(notice)) = (&mut summary, preview.as_ref().filter(|b| b.page == Page::Mail)) {
             if self.island.preview.pinned().is_some_and(|key| key != (notice.page, notice.id)) {
                 self.release_message();
             }
-            let mode = settings::preview_mode(&self.island.settings.values);
             self.island.preview.present(model, notice, mode, || {
                 self.dock.notice_icon(notice.window, &notice.app_id)
             });
@@ -249,9 +282,6 @@ impl App {
             self.release_message();
         }
         if let Some(model) = &mut summary {
-            let local = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-            model.compact.clock = crate::i18n::hm(local.wHour, local.wMinute);
-            model.compact.expanded = self.island.clock_expanded || self.island.view.is_some();
             model.compact.offline = crate::menubar::island_offline(self.island_only());
         }
 
@@ -294,7 +324,8 @@ impl App {
         }
     }
 
-    /// 空闲时只改变顶栏本身。工具、媒体和消息控件各自有独立的命中与返回路径。
+    /// 主体单击进入未读列表或当前天气，不触发某条通知的“打开应用”操作。
+    /// 工具、播放和邮件控件仍按各自的按下目标处理。
     fn activate_strip(&mut self, hit: Hit) {
         if !self.island.enabled() || self.bar_away
             || self.bar.as_ref().and_then(|bar| bar.island_action(hit.part())) != Some(hit)
@@ -308,16 +339,16 @@ impl App {
                     self.dispatch_island_action(Page::Music, action, false);
                 }
             }
-            Hit::Tools => {
-                if self.island.page(false) == Some(Page::Home) {
-                    self.close_island_window(false, true);
+            Hit::Tools => self.toggle_island_page(Page::Home),
+            Hit::Status(page) => self.toggle_island_page(page),
+            Hit::Overview | Hit::Unread(_) => {
+                if let Some(target) = self.island.overview_target() {
+                    self.open_island(target, Opening::Manual, false);
                 } else {
-                    self.island.clock_expanded = true;
-                    self.open_island(Page::Home, Opening::Manual, false);
+                    self.close_island_window(false, true);
                 }
             }
             _ if self.island.view.is_some() => self.close_island_window(false, true),
-            Hit::Clock => self.island.clock_expanded = !self.island.clock_expanded,
             Hit::Activity(page) => {
                 let target = if page == Page::Home { Page::Home } else { self.reopen_target() };
                 self.open_island(target, Opening::Manual, false);
@@ -325,13 +356,21 @@ impl App {
         }
     }
 
+    fn toggle_island_page(&mut self, page: Page) {
+        if self.island.page(false) == Some(page) {
+            self.close_island_window(false, true);
+        } else {
+            self.open_island(page, Opening::Manual, false);
+        }
+    }
+
     fn focus_strip(&mut self, part: Option<Part>) {
         let Some(bar) = self.bar.as_mut() else { return };
         let focus = bar.focus_island(part);
-        match bar.island_action(Part::Body) {
-            Some(Hit::Message(key, _)) if focus.is_some() => self.hold_message(key, true, true),
+        match bar.island_action(Part::Body).and_then(Hit::preview_key) {
+            Some(key) if focus.is_some() => self.hold_message(key, true, true),
             _ => {
-                // 胶囊收窄成时钟后，其主体不再指向消息。仍须按原身份恢复倒计时。
+                // 胶囊收窄或焦点离开后，仍须按原身份恢复预览倒计时。
                 if let Some(key) = self.island.preview.pinned() {
                     self.hold_message(key, true, false);
                 }
@@ -550,7 +589,6 @@ impl App {
             self.island.report(t("Shortcut already in use").into());
         }
         if !enabled {
-            self.island.clock_expanded = false;
             self.close_island_window(true, false);
             if self.island.page(false).is_some_and(|page| !page.is_setting()) {
                 self.close_island_window(false, false);

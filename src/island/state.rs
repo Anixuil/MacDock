@@ -24,6 +24,7 @@ impl Page {
             Self::Music => "Now playing",
             Self::Translate => "Translate",
             Self::Weather => "World clock and weather",
+            Self::CurrentWeather => "Current weather",
             Self::Calendar => "Calendar",
             Self::Countdown => "Workday countdown",
             Self::Shelf => "File shelf",
@@ -65,7 +66,7 @@ impl Page {
             Self::Mail => '\u{E715}',
             Self::Music => '\u{E8D6}',
             Self::Translate => '\u{F2B7}',
-            Self::Weather => '\u{E753}',
+            Self::Weather | Self::CurrentWeather => '\u{E753}',
             Self::Calendar => '\u{E787}',
             Self::Countdown => '\u{E916}',
             Self::Shelf => '\u{E8B7}',
@@ -207,7 +208,7 @@ pub fn tool_order(settings: &serde_json::Value) -> Vec<Page> {
     tools
 }
 
-/// 仅在顶栏展示正在进行的工作或即时提醒。历史未读、普通待办和天气不能抢占时钟。
+/// 在顶栏展示正在进行的工作或即时提醒。未读和天气由各自的入口处理。
 pub(super) fn foreground(item: &Activity) -> bool {
     match item.page {
         Page::Music | Page::Approvals | Page::Agents | Page::Capture | Page::Focus

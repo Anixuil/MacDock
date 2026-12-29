@@ -80,14 +80,14 @@ Feedback, bug reports, and contributions are welcome. If you repost or feature t
 
 | Feature | How to try |
 | --- | --- |
-| [Dynamic Island](docs/dynamic-island.md) | Open **Dock Settings… → Menu Bar → Island settings**. Click the idle capsule for the clock, then select **···** to open tools. Press `Ctrl+F` in the panel to search. Choose how alerts appear under **Notifications → Settings → Capsule preview**. |
+| [Dynamic Island](docs/dynamic-island.md) | Open **Dock Settings… → Menu Bar → Island settings**. Click the island to see all unread notifications or, if there are none, the current weather. Click outside to collapse it. Select **···** for tools or press `Ctrl+F` in the panel to search. Choose how alerts appear under **Notifications → Settings → Capsule preview**. |
 | Dynamic Island only | Under **Dock Settings… → Menu Bar → Dynamic Island**, turn on **Dynamic Island only** and restart MacDock. Follow the island setup wizard on first use. The Windows taskbar stays visible, and MacDock skips the Dock, menu bar and other desktop enhancements. To restore your previous preferences, open `macdock.exe` again or run `.\macdock.exe --settings`, turn off the switch and restart MacDock. |
 | App switching | Tap `Alt+Tab` to switch without opening the panel. Hold Alt to browse. The highlight speeds up on rapid presses, and releasing Alt selects the last choice. A dark background appears while the blur finishes. |
 | Rain & snow on glass | Top-left menu → **Rain & Snow** → **Always snow** or **Always rain**. When set to **Weather sync**, precipitation depends on live weather data. |
 | Mid-animation Genie bounce-back | Click the active app's dock icon to minimize it, then click it again mid-animation to reverse and expand immediately. |
 | Mission Control | Press `Ctrl + Alt + F3` to pick from live window previews. The Show Desktop button on the right temporarily moves windows aside. |
 | Spotlight & unit conversion | Press `Alt + Space` and try typing `12 in to cm` or `32 f to c`. If another app claims the shortcut, click the top-bar magnifier. |
-| Desktop widgets | Top-left menu → **Edit Widgets…**. Right-click any card to configure it, including setting your city in the Weather widget. |
+| Desktop widgets | Top-left menu → **Edit Widgets…**. Right-click Weather and leave City blank to follow your Windows location, or enter a fixed city. Weather sync follows the first Weather widget. |
 | Media controls | Play audio in any player that supports Windows System Media Transport Controls, then hover the left media area on the dock to pause or skip. NetEase Cloud Music heart toggle uses a global shortcut — see [Quick Start](docs/quick-start.en.txt). |
 
 This release uses unified presets for icon size, magnification scale, and bottom margin to keep appearance settings streamlined.
@@ -147,6 +147,7 @@ Window and tray behavior may vary across WeChat versions; detection and tray cal
 
 ## Quitting & Restoring the Taskbar
 
+- To start manually, leave Start at login off and open a desktop shortcut to `macdock.exe`. MacDock no longer rewrites a missing login path when it starts.
 - Quit any other running MacDock version first — versions share the single-instance identifier and user login startup entry, so avoid enabling startup on two builds at once.
 - Open the top-left menu and choose **Quit Dock**. If the menu bar is hidden, right-click the empty gap between dock icons to quit.
 - If the taskbar stays hidden after an unexpected crash, launch `macdock.exe` once more and quit normally. If it still does not return, make sure MacDock is not running, open PowerShell in the extracted folder, and run `.\macdock.exe --restore`.
@@ -161,7 +162,7 @@ Window and tray behavior may vary across WeChat versions; detection and tray cal
 - Genie animations may cache minimized window snapshots in `%LOCALAPPDATA%\MacDock-Preview-V2\snaps`. These images can contain private screen contents — never upload this cache directory to a public Issue.
 - When restoring one window, Genie may briefly hold the background of the restore area in memory so the app can repaint while the animation runs. This background and the temporary frame requested from the app stay out of the preview cache. Opening a window does not wait for a saved image to load.
 - **Show AI Usage** is off by default for new setups (existing Preview users keep their saved setting — please check the menu toggle). When enabled, MacDock reads local session logs from tools such as Claude Code, Codex, and Antigravity; disabling it stops polling. Enabling the separate Claude quota lookup uses your existing local login credentials to query Anthropic's usage endpoint.
-- The Weather widget queries Open-Meteo for city lookup and forecasts. Selecting a web search result opens your default browser. This fork does not connect to the upstream auto-updater.
+- Weather uses Open-Meteo for city searches and forecasts. Current location sends Windows coordinates rounded to two decimal places without saving them to settings. If location is unavailable, check Windows **Settings → Privacy & security → Location** or enter a city. Selecting a web search result opens your default browser. This fork does not connect to the upstream auto-updater.
 
 ## Building from Source
 

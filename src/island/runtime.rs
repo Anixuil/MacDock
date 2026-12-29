@@ -23,7 +23,6 @@ pub type SharedView = Rc<RefCell<View>>;
 #[derive(Default)]
 pub struct Host {
     pub(crate) preview: super::banner::Inline,
-    pub(super) clock_expanded: bool,
     pub(crate) presentation:super::presentation::Presentation,
     pub exit: super::exit::Exit,
     pub hwnd: isize,
@@ -76,7 +75,7 @@ fn group(page: Page) -> Page {
         Page::Quotas | Page::Approvals => Page::Agents,
         Page::Notes | Page::Clipboard | Page::Shelf | Page::Links => Page::Tasks,
         Page::Devices | Page::Storage | Page::Focus | Page::Topmost => Page::Capture,
-        Page::Countdown | Page::Weather => Page::Calendar,
+        Page::Countdown | Page::Weather | Page::CurrentWeather => Page::Calendar,
         _ => page,
     }
 }
@@ -268,6 +267,26 @@ impl Host {
         }
     }
 
+    /// 工具页上次的搜索条件和短时预览是否到期，都不影响默认入口。
+    pub(super) fn unread_summary(&self) -> Option<super::notifications::UnreadSummary> {
+        let ctx = self.environment(Page::Notifications, &self.settings.values, None);
+        self.notifications.unread_summary(&ctx)
+    }
+
+    /// 每次单击都重新核对未读。天气页收到新提醒后可以直达通知列表，点已展开的入口则收起。
+    pub(super) fn overview_target(&mut self) -> Option<Page> {
+        let current = self.page(false);
+        if matches!(current, Some(Page::Notifications | Page::Wizard)) {
+            return None;
+        }
+        if self.unread_summary().is_some() {
+            self.notifications.open_unread();
+            Some(Page::Notifications)
+        } else {
+            current.is_none().then_some(Page::CurrentWeather)
+        }
+    }
+
     /// 只选择一条消息交给顶栏。勿扰、编辑和高优先级操作期间不接管当前内容。
     pub(super) fn message_preview(&mut self) -> Option<super::api::Banner> {
         if !self.enabled() || self.quiet() || self.busy || self.editing.is_some()
@@ -417,6 +436,12 @@ impl Host {
         }
         self.activities.sort_by_key(|a| std::cmp::Reverse(a.priority));
         let mut summary = state::summarize(&self.settings, &self.activities, self.view.is_some());
+        summary.compact.notifications_open = self.page(false) == Some(Page::Notifications);
+        // 天气是空闲胶囊的内容，不作为活动抢占未读或让短线自行展开。
+        let weather = self.environment(Page::CurrentWeather, &settings, None);
+        summary.compact.weather = self.calendar.strip_weather(&weather);
+        summary.compact.weather_pending = summary.compact.weather.is_none()
+            && self.calendar.strip_weather_pending(&weather);
         let devices = self.environment(Page::Devices, &settings, None);
         summary.compact.low_battery = self.system.computer_low(&devices);
         if settings::flag(&settings, "music_cover") {
@@ -546,6 +571,7 @@ fn same_rows(a: &[Row], b: &[Row]) -> bool {
             (Row::Buttons(x), Row::Buttons(y)) => x == y,
             (Row::Quotas(x), Row::Quotas(y)) => x == y,
             (Row::NowPlaying(x), Row::NowPlaying(y)) => x == y,
+            (Row::Weather(x), Row::Weather(y)) => x == y,
             (Row::BatteryHistory(x), Row::BatteryHistory(y)) => x == y,
             (
                 Row::Item { id, title, detail },
@@ -601,9 +627,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn clock_and_private_preview_share_the_hidden_bar_without_opening_a_panel() {
-        use super::super::{api::BannerAction, banner::Hit, strip::Part, Event};
-        use crate::{config::Config, display::Display, dock::Dock, menubar, App};
+    fn island_click_prefers_unread_then_weather_and_clicking_outside_preserves_unread() {
+        use super::super::{banner::Hit, strip::Part, Event};
+        use crate::{config::Config, display::Display, dock::Dock, flyout::FlyEv, menubar, App};
         use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
 
         // 仅创建隐藏的测试宿主，不设置 AppBar、不注册热键、不运行系统通知轮询。
@@ -622,41 +648,96 @@ mod tests {
         app.island.settings.values = serde_json::json!({
             "enabled": true, "guide": "completed", "notifications": true, "messages": true,
             "notice_connected": true, "notice_other": true, "motion_off": true, "tools_shelf_off": true,
+            "panel_material": 0,
         });
         let model = |app: &App| app.bar.as_ref().unwrap().island.summary().unwrap().clone();
         app.handle_island(Event::StripFocus(None));
-        assert!(!model(&app).compact.expanded);
-        app.handle_island(Event::Activate(Hit::Clock));
-        let idle = model(&app);
-        assert!(idle.compact.expanded && !idle.compact.clock.is_empty());
-        assert_eq!(app.bar.as_ref().unwrap().island_action(Part::Tools), Some(Hit::Tools));
+        let body = |app: &App| app.bar.as_ref().unwrap().island_action(Part::Body).unwrap();
+        let outside = |app: &mut App| {
+            let hwnd = app.island.main_window;
+            assert_ne!(hwnd, 0);
+            assert!(!unsafe { IsWindowVisible(HWND(hwnd as _)).as_bool() });
+            app.island_input(hwnd, FlyEv::Deactivated);
+            assert!(!model(app).open && app.fly.is_none());
+        };
+        assert_eq!(body(&app), Hit::Overview);
+        app.handle_island(Event::Activate(body(&app)));
+        assert_eq!(app.island.page(false), Some(Page::CurrentWeather));
+        outside(&mut app);
         assert!(app.fly.is_none() && app.island.view.is_none());
 
         app.island.notifications = super::super::notifications::Notifications::preview_fixture(&app.island.settings.values);
         app.handle_island(Event::StripFocus(None));
         let alert = model(&app);
         let key = (Page::Notifications, alert.compact.preview.unwrap().id);
-        assert_eq!(alert.primary.unwrap().title, "Test app");
+        assert!(alert.primary.unwrap().title.starts_with("Test app"));
+        assert_eq!(body(&app), Hit::Unread(key.1));
         app.handle_island(Event::StripHover(key, true));
         assert!(model(&app).primary.unwrap().title.contains("Private body"));
         app.island.settings.values["messages"] = false.into();
         app.handle_island(Event::StripHover(key, true));
-        assert_eq!(model(&app).primary.unwrap().title, "Test app");
+        assert!(!model(&app).primary.unwrap().title.contains("Private body"));
         app.handle_island(Event::StripHover(key, false));
-        app.handle_island(Event::Activate(Hit::Message(key, BannerAction::Dismiss)));
-        let restored = model(&app);
-        assert!(restored.primary.is_none() && restored.compact.preview.is_none());
-        assert!(restored.compact.expanded && !restored.compact.clock.is_empty());
+        for click_menu_bar in [false, true] {
+            app.handle_island(Event::Activate(body(&app)));
+            assert_eq!(app.island.page(false), Some(Page::Notifications));
+            assert_eq!(app.island.unread_summary().unwrap().count, 1);
+            if click_menu_bar {
+                assert!(app.handle(crate::Ev::Bar(menubar::BarEv::Down(0, 0))));
+                assert!(app.island.view.is_none() && app.fly.is_none());
+            } else {
+                outside(&mut app);
+            }
+            let restored = model(&app).compact.preview.unwrap();
+            assert!(restored.icon_only && restored.count == 1 && restored.id == key.1);
+            assert!(app.island.message_preview().is_none());
+        }
+        // 从实际列表行进入详情，最后一条已读后下次单击应直达实况，不能重新弹出旧预览。
+        app.handle_island(Event::Activate(body(&app)));
+        let view = app.island.view_for(false).unwrap();
+        let id = view.borrow().rows.iter().find_map(|row| match row {
+            Row::Item { id, title, .. } if title.contains("Test app") => Some(*id),
+            _ => None,
+        }).expect("the unread row");
+        view.borrow_mut().intent = Some(super::super::state::Target::Invoke(Action::Click(id)));
+        app.island_input(app.island.main_window, FlyEv::Data);
+        assert!(app.island.unread_summary().is_none());
+        outside(&mut app);
+        assert!(model(&app).compact.preview.is_none());
+        assert_eq!(body(&app), Hit::Overview);
+        app.handle_island(Event::Activate(body(&app)));
+        assert_eq!(app.island.page(false), Some(Page::CurrentWeather));
+        outside(&mut app);
         assert!(app.fly.is_none() && app.island.view.is_none());
         assert!(!unsafe { IsWindowVisible(hwnd).as_bool() });
         app.bar.as_mut().unwrap().shutdown();
     }
 
     #[test]
-    fn idle_history_never_redirects_a_clock_click_to_mail_or_notifications() {
+    fn a_new_notification_can_be_opened_directly_from_weather() {
+        let mut host = Host::default();
+        host.live = true;
+        host.visible = true;
+        host.settings.values = serde_json::json!({
+            "enabled": true, "guide": "completed", "notifications": true,
+            "notice_connected": true, "notice_qq": true, "wechat": true,
+        });
+        host.view = Some(Rc::new(RefCell::new(View::new(Page::CurrentWeather, Opening::Manual, false))));
+        assert_eq!(host.overview_target(), None);
+        host.notifications = super::super::notifications::Notifications::unread_fixture(&host.settings.values);
+        assert_eq!(host.overview_target(), Some(Page::Notifications));
+        host.view.as_ref().unwrap().borrow_mut().navigate(Page::Notifications, 0.);
+        assert_eq!(host.overview_target(), None);
+        let unread = host.unread_summary().unwrap();
+        assert_eq!((unread.count, unread.unknown), (2, true));
+    }
+
+    #[test]
+    fn tools_and_activity_navigation_remain_separate_from_the_overview() {
         let mut host = Host::default();
         for page in [Page::Mail, Page::Notifications] {
             host.activities = vec![Activity::new(page, 10, "Unread", 5)];
+            assert_eq!(host.overview_target(), Some(Page::CurrentWeather));
             assert_eq!(host.entry_page(), Page::Home);
             host.activities.push(Activity::new(Page::Music, 20, "Track", 1));
             assert_eq!(host.entry_page(), Page::Music);

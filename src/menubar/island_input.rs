@@ -46,6 +46,7 @@ fn element_id(part: Part) -> u32 {
         Part::Tools => 2,
         Part::Playback => 3,
         Part::Dismiss => 4,
+        Part::Status => 5,
     }
 }
 
@@ -55,7 +56,7 @@ impl MenuBar {
             return None;
         }
         if part == Part::Body && !self.island.source_visible() {
-            return Some(Hit::Clock);
+            return Some(Hit::Overview);
         }
         Hit::of(self.island.summary()?, part)
     }
@@ -66,8 +67,8 @@ impl MenuBar {
 
     /// 同一应用连续到达两条同名消息时，旧 UIA 节点也不能操作新消息。
     pub(super) fn invalidate_island_target(&mut self, next: Option<&Summary>) {
-        let body = |data: &Summary| Hit::of(data, Part::Body);
-        if self.island.summary().and_then(body) == next.and_then(body) {
+        let targets = |data: &Summary| (Hit::of(data, Part::Body), Hit::of(data, Part::Status));
+        if self.island.summary().map(targets) == next.map(targets) {
             return;
         }
         self.cancel_preview_hover();
@@ -97,9 +98,7 @@ impl MenuBar {
     pub(super) fn update_preview_hover(&mut self, x: Option<i32>) {
         let current = self.preview_hover;
         let next = x.and_then(|x| {
-            let Hit::Message(key, _) = self.island_hit(x)? else {
-                return None;
-            };
+            let key = self.island_hit(x)?.preview_key()?;
             // 经过关闭键不展开。已展开时在摘要与关闭键之间移动不会收起。
             let pinned = current.is_some_and(|old| old.key == key && old.due.is_none());
             (pinned || self.island.part(x) == Some(Part::Body)).then_some((key, x))
@@ -146,7 +145,7 @@ impl MenuBar {
         self.preview_hover = None;
         if self.island.hovered
             && self.island.part(hover.x) == Some(Part::Body)
-            && matches!(self.island_hit(hover.x), Some(Hit::Message(key, _)) if key == hover.key)
+            && self.island_hit(hover.x).and_then(Hit::preview_key) == Some(hover.key)
         {
             self.preview_hover = Some(PreviewHover { due: None, ..hover });
             island::send(Event::StripHover(hover.key, true));
@@ -229,7 +228,7 @@ impl MenuBar {
             }
             13 | 32 => {
                 if let Some(hit) = self.island_action(focused) {
-                    if matches!(hit, Hit::Tools | Hit::Activity(_)) {
+                    if matches!(hit, Hit::Tools | Hit::Activity(_) | Hit::Status(_) | Hit::Overview | Hit::Unread(_)) {
                         self.island_keyboard.resume = Some(focused);
                     }
                     island::send(Event::Activate(hit));
@@ -298,11 +297,16 @@ impl MenuBar {
                     Part::Tools => t("Open tools").into(),
                     Part::Dismiss => t("Dismiss notification").into(),
                     Part::Playback => t("Play or pause").into(),
-                    Part::Body if model.primary.is_some() && !self.island.source_visible() => {
-                        if model.compact.clock.is_empty() {
-                            t("Show clock").into()
+                    Part::Status => model.compact.status.as_ref().map(|item| item.title.clone()).unwrap_or_default(),
+                    Part::Body if model.open && (model.compact.notifications_open
+                        || !matches!(Hit::of(model, Part::Body), Some(Hit::Unread(_)))) => {
+                        t("Collapse island").into()
+                    }
+                    Part::Body if !self.island.source_visible() && model.primary.is_some() => {
+                        if matches!(Hit::of(model, Part::Body), Some(Hit::Unread(_))) {
+                            t("Open unread notifications").into()
                         } else {
-                            model.compact.clock.clone()
+                            t("Show current weather").into()
                         }
                     }
                     Part::Body => body_label(model, self.island.label()),
@@ -325,10 +329,32 @@ fn body_label(data: &Summary, visible_title: Option<&str>) -> String {
     let mut fields = Vec::new();
     if let Some(item) = &data.primary {
         fields.push(visible_title.unwrap_or(&item.title).to_owned());
+    } else {
+        fields.push(t("Show current weather").into());
+        if let Some(weather) = &data.compact.weather {
+            fields.push(weather.temperature_label());
+            fields.push(weather.condition.clone());
+            if weather.stale {
+                fields.push(t("Showing the last successful forecast").into());
+            }
+        } else if data.compact.weather_pending {
+            fields.push(t("Temperature unavailable").into());
+        }
     }
     if let Some(preview) = &data.compact.preview {
+        let is_unread = matches!(Hit::of(data, Part::Body), Some(Hit::Unread(_)));
         if preview.count > 0 {
-            fields.push(preview.count.to_string());
+            // 视觉角标最多显示 99+，读屏仍可以读到完整的跨应用计数。
+            if is_unread && !preview.icon_only {
+                fields.push(t("Total unread").into());
+            }
+            let suffix = if preview.unknown { "+" } else { "" };
+            fields.push(format!("{}{suffix}", preview.count));
+        } else if preview.unknown {
+            fields.push(t("Unread messages").into());
+        }
+        if is_unread {
+            fields.push(t("Open unread notifications").into());
         }
     } else if data.unread > 0 || data.attention {
         fields.push(t("Unread messages").into());
@@ -341,14 +367,7 @@ fn body_label(data: &Summary, visible_title: Option<&str>) -> String {
             fields.push(t("Low battery").into());
         }
     }
-    if !data.compact.clock.is_empty() {
-        fields.push(data.compact.clock.clone());
-    }
-    if fields.is_empty() {
-        t("Show clock").into()
-    } else {
-        fields.join(" · ")
-    }
+    fields.join(" · ")
 }
 
 #[cfg(test)]
@@ -384,8 +403,7 @@ mod tests {
 
     fn idle() -> Summary {
         let mut model = state::summarize(&Settings::default(), &[], false);
-        model.compact.clock = "23:40".into();
-        model.compact.expanded = true;
+        model.rest = 1;
         model
     }
 
@@ -395,9 +413,16 @@ mod tests {
         model.compact.preview = Some(Preview {
             id,
             count: 2,
+            unknown: false,
             icon: None,
             icon_only: false,
         });
+        model
+    }
+
+    fn mail(id: u64, title: &str) -> Summary {
+        let mut model = message(id, title);
+        model.primary.as_mut().unwrap().page = Page::Mail;
         model
     }
 
@@ -436,10 +461,10 @@ mod tests {
     }
 
     #[test]
-    fn clock_tools_playback_and_message_buttons_route_separately() {
+    fn overview_tools_playback_and_mail_buttons_route_separately() {
         let mut bar = bar();
         show(&mut bar, idle());
-        click(&mut bar, Part::Body, Hit::Clock);
+        click(&mut bar, Part::Body, Hit::Overview);
         click(&mut bar, Part::Tools, Hit::Tools);
         let mut music = idle();
         music.primary = Some(Activity::new(Page::Music, 20, "Test song", 1));
@@ -450,7 +475,13 @@ mod tests {
         click(&mut bar, Part::Playback, Hit::Playback(101));
         click(&mut bar, Part::Tools, Hit::Tools);
         show(&mut bar, message(7, "App"));
-        let key = (Page::Notifications, 7);
+        click(&mut bar, Part::Body, Hit::Unread(7));
+        assert!(!bar.island.has_part(Part::Dismiss));
+        bar.island.hovered = true;
+        show(&mut bar, message(7, "App"));
+        click(&mut bar, Part::Tools, Hit::Tools);
+        show(&mut bar, mail(7, "Mail"));
+        let key = (Page::Mail, 7);
         click(&mut bar, Part::Body, Hit::Message(key, BannerAction::Open));
         click(
             &mut bar,
@@ -463,16 +494,28 @@ mod tests {
     }
 
     #[test]
+    fn status_and_unread_controls_keep_separate_click_targets() {
+        let mut bar = bar();
+        let mut model = message(27, "Test app");
+        model.compact.preview.as_mut().unwrap().icon_only = true;
+        model.compact.status = Some(Activity::new(Page::Approvals, 100, "Approval needed", 1));
+        show(&mut bar, model);
+        click(&mut bar, Part::Body, Hit::Unread(27));
+        click(&mut bar, Part::Status, Hit::Status(Page::Approvals));
+        assert!(!bar.island.has_part(Part::Dismiss));
+    }
+
+    #[test]
     fn a_changed_target_or_release_over_a_neighbor_cancels_the_press() {
         let mut bar = bar();
-        show(&mut bar, message(17, "Sample"));
+        show(&mut bar, mail(17, "Sample"));
         let body = center(&bar, Part::Body);
         let dismiss = center(&bar, Part::Dismiss);
         bar.handle(BarEv::Down(body, 0));
         bar.handle(BarEv::Up(dismiss, 0));
         assert!(pending().is_empty());
         bar.handle(BarEv::Down(dismiss, 0));
-        show(&mut bar, message(18, "Sample"));
+        show(&mut bar, mail(18, "Sample"));
         bar.handle(BarEv::Up(dismiss, 0));
         assert!(pending().is_empty());
     }
@@ -482,7 +525,7 @@ mod tests {
         let mut bar = bar();
         show(
             &mut bar,
-            message(
+            mail(
                 5,
                 "An unusually long but entirely synthetic application name",
             ),
@@ -497,21 +540,21 @@ mod tests {
         assert!(matches!(
             pending().as_slice(),
             [Ev::Island(Event::StripHover(
-                (Page::Notifications, 5),
+                (Page::Mail, 5),
                 true
             ))]
         ));
         bar.handle(BarEv::Move(x + 1, 15));
         assert!(pending().is_empty());
-        show(&mut bar, message(5, "Short"));
+        show(&mut bar, mail(5, "Short"));
         assert!(matches!(
             pending().as_slice(),
             [Ev::Island(Event::StripHover(
-                (Page::Notifications, 5),
+                (Page::Mail, 5),
                 false
             ))]
         ));
-        show(&mut bar, message(6, "New"));
+        show(&mut bar, mail(6, "New"));
         assert!(pending().is_empty());
         assert_eq!(bar.focus_island(Some(Part::Body)), None);
     }
@@ -534,12 +577,53 @@ mod tests {
     }
 
     #[test]
-    fn clock_only_fallback_cannot_open_an_invisible_message() {
+    fn a_narrow_notification_still_opens_the_list_without_a_dismiss_action() {
         let mut bar = bar();
         bar.screen_w = 88.;
         show(&mut bar, message(5, "Private"));
-        assert!(!bar.island.source_visible());
+        assert!(bar.island.source_visible());
         assert!(!bar.island.has_part(Part::Dismiss));
-        click(&mut bar, Part::Body, Hit::Clock);
+        click(&mut bar, Part::Body, Hit::Unread(5));
+    }
+
+    #[test]
+    fn weather_accessibility_announces_real_temperatures_and_yields_to_unread() {
+        let mut data = idle();
+        data.compact.weather_pending = true;
+        let waiting = body_label(&data, None);
+        assert!(waiting.contains(t("Temperature unavailable")));
+        assert!(!waiting.contains("0°C"));
+        let reading = crate::island::api::WeatherNow {
+            temperature: -0.25,
+            code: Some(71),
+            is_day: true,
+            condition: "Snow".into(),
+            stale: false,
+        };
+        assert_eq!(reading.temperature_label(), "0°C");
+        let reading = crate::island::api::WeatherNow { temperature: -12.6, stale: true, ..reading };
+        data.compact.weather_pending = false;
+        data.compact.weather = Some(reading.clone());
+        let label = body_label(&data, None);
+        assert!(label.contains("-13°C") && label.contains("Snow"));
+        assert!(label.contains(t("Showing the last successful forecast")));
+        let mut alert = message(7, "App");
+        alert.compact.weather = Some(reading);
+        assert!(!body_label(&alert, None).contains("°C"));
+        assert_eq!(Hit::of(&alert, Part::Body), Some(Hit::Unread(7)));
+    }
+
+    #[test]
+    fn accessible_labels_distinguish_weather_and_mixed_unread_counts() {
+        assert_eq!(body_label(&idle(), None), t("Show current weather"));
+        let mut data = message(5, "App");
+        data.compact.preview.as_mut().unwrap().unknown = true;
+        let label = body_label(&data, None);
+        assert!(label.contains("2+") && label.contains(t("Open unread notifications")));
+        data.compact.preview.as_mut().unwrap().count = 125;
+        assert!(body_label(&data, None).contains("125+"));
+        data.compact.preview.as_mut().unwrap().count = 0;
+        let label = body_label(&data, None);
+        assert!(label.contains(t("Unread messages")) && !label.contains("0"));
     }
 }

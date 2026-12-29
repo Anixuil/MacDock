@@ -3,14 +3,16 @@
 //! private notification database is needed to receive an attention flash.
 mod banner;
 mod clients;
+mod focus;
 mod history;
+mod icons;
 mod inbox;
 mod labels;
 mod panel;
 mod telegram;
 mod windows_feed;
 
-use super::api::{Action, Activity, Context, Effect, Module, Page, Row};
+use super::api::{Action, Activity, BannerKind, Context, Effect, Module, Page, Row};
 use crate::i18n::{fill, t};
 use inbox::{App, Client, Inbox, Notice, Policy, Rule};
 use serde_json::json;
@@ -18,6 +20,20 @@ use std::time::{Duration, Instant};
 use windows_feed::{Access, Feed, Prompt};
 
 pub(crate) use labels::translation;
+
+/// 顶栏只需最近一条未读的来源和全部未读的数量，不携带标题、正文或聊天链接。
+#[derive(Debug)]
+pub(super) struct UnreadSummary {
+    pub(super) id: u64,
+    pub(super) kind: BannerKind,
+    pub(super) app_id: String,
+    pub(super) window: Option<(isize, u32)>,
+    pub(super) app: String,
+    pub(super) icon: Option<std::sync::Arc<tiny_skia::Pixmap>>,
+    pub(super) count: u32,
+    /// 至少一个来源只有系统闪烁信号，不能把信号次数计入已知消息数。
+    pub(super) unknown: bool,
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 enum Screen {
@@ -37,8 +53,9 @@ enum Filter {
     Muted,
 }
 
-/// Sending a restore or a tray callback is asynchronous. Keep the original
-/// notice until that exact window (or a verified tray process) takes focus.
+const ACTIVATION_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// 恢复窗口或调用托盘是异步的，需等目标窗口或已核实的进程真正获得焦点。
 #[derive(Clone, Copy)]
 struct Activation {
     id: u32,
@@ -49,7 +66,7 @@ struct Activation {
 
 impl Activation {
     fn new(id: u32, pid: u32, window: Option<isize>, now: Instant) -> Self {
-        Self { id, pid, window, deadline: now + Duration::from_secs(4) }
+        Self { id, pid, window, deadline: now + ACTIVATION_TIMEOUT }
     }
 }
 
@@ -64,6 +81,8 @@ pub(crate) struct Notifications {
     policy: Policy,
     screen: Screen,
     filter: Filter,
+    /// 顶栏入口临时查看未读，离开时恢复工具页原有的筛选。
+    previous_filter: Option<Filter>,
     group: Option<String>,
     search: String,
     app_search: String,
@@ -76,6 +95,7 @@ pub(crate) struct Notifications {
     clearing: bool,
     opening: Option<u32>,
     activation: Option<Activation>,
+    focus: focus::Focus,
     telegram: Option<telegram::Intent>,
     last_sound: Option<Instant>,
     expiry: Option<Instant>,
@@ -85,6 +105,60 @@ pub(crate) struct Notifications {
 }
 
 impl Notifications {
+    /// 从仍可见的未读记录生成常驻状态。临时预览、列表分组和搜索都不影响总数。
+    pub(super) fn unread_summary(&self, ctx: &Context<'_>) -> Option<UnreadSummary> {
+        if !ctx.enabled {
+            return None;
+        }
+        let mut count = 0;
+        let mut unknown = false;
+        let mut newest: Option<&Notice> = None;
+        for item in &self.inbox.items {
+            if !item.visible_unread() || !self.display(ctx, item) {
+                continue;
+            }
+            if item.stamp.is_some() {
+                count += 1;
+            } else {
+                unknown = true;
+            }
+            // Windows 监听与任务栏事件异步到达。时间相同时保留队首更新的记录。
+            if newest.is_none_or(|last| item.created > last.created) {
+                newest = Some(item);
+            }
+        }
+        let item = newest?;
+        Some(UnreadSummary {
+            id: item.id.into(),
+            kind: item.app.client.banner_kind(),
+            app_id: item.app.id.clone(),
+            window: item.window,
+            app: item.app.name.clone(),
+            icon: self.feed.as_ref().and_then(|feed| feed.icon(&item.app.id)),
+            count,
+            unknown,
+        })
+    }
+
+    /// 从灵动岛进入时总是显示所有应用的未读记录。打开列表本身不改变阅读状态。
+    pub(super) fn open_unread(&mut self) {
+        self.reset_list();
+        self.previous_filter.get_or_insert(self.filter);
+        self.filter = Filter::Unread;
+        self.inbox.expire(Instant::now(), true);
+    }
+
+    /// 清除本次浏览的筛选上下文，不打断已提交的来源窗口切换。
+    fn reset_list(&mut self) {
+        self.leave_chat();
+        self.screen = Screen::List;
+        self.group = None;
+        self.search.clear();
+        self.app_search.clear();
+        self.draft = None;
+        self.previous = None;
+    }
+
     pub(super) fn permitted(&self, ctx: &Context<'_>) -> bool {
         ctx.on("notifications") && ctx.on("notice_connected") && self.access == Access::Allowed
     }
@@ -239,17 +313,10 @@ impl Notifications {
         self.clients.as_ref()
     }
 
-    fn seen(&mut self, client: Client, pid: u32) {
-        self.inbox.end_flashes(client, pid);
-        // Focusing an app only resolves its own attention request. It gives
-        // no evidence that any other messages or accounts have been read.
-        for entry in &mut self.inbox.items {
-            if entry.stamp.is_none() && entry.app.client == client
-                && entry.window.is_some_and(|(_, source)| source == pid)
-            {
-                entry.unread = false;
-            }
-        }
+    /// 恢复或托盘调用发出后，按实际目标进程关联后续前台事件。
+    fn expect_activation(&mut self, id: u32, pid: u32, window: Option<isize>, now: Instant) {
+        self.focus.target(id, pid, now);
+        self.activation = Some(Activation::new(id, pid, window, now));
     }
 
     fn finish_open(&mut self, ctx: &Context<'_>, id: u32, error: Option<&str>, out: &mut Vec<Effect>) {
@@ -258,6 +325,9 @@ impl Notifications {
         }
         self.activation = None;
         self.opening = None;
+        if error.is_some() {
+            self.focus.cancel(id);
+        }
         if self.inbox.by_id(id).is_none() {
             return;
         }
@@ -283,6 +353,11 @@ impl Notifications {
         if self.shell_active && self.clients.is_none() {
             self.client(ctx);
         }
+        if self.shell_active {
+            self.observe_foreground();
+        } else {
+            self.focus = focus::Focus::default();
+        }
         if !self.shell_active && self.opening.is_none() && ctx.page != Some(Page::Notifications) {
             self.clients = None;
         }
@@ -291,22 +366,22 @@ impl Notifications {
                 clients::Update::Flash(entry) if entry.app.client.enabled(ctx) => {
                     self.receive(ctx, now, entry)
                 }
-                clients::Update::Seen(client, pid) if client.enabled(ctx) => {
-                    self.seen(client, pid);
+                clients::Update::Seen(source) if self.shell_active => {
+                    self.seen(source);
                 }
                 clients::Update::Telegram(token, result) => {
                     out.extend(self.finish_chat(ctx, token, result));
                 }
                 clients::Update::Window(id, hwnd, pid) if self.opening == Some(id) => {
                     if clients::activate(hwnd, pid) {
-                        self.activation = Some(Activation::new(id, pid, Some(hwnd), now));
+                        self.expect_activation(id, pid, Some(hwnd), now);
                     } else {
                         self.finish_open(ctx, id, Some("Could not open the app. Try again."), out);
                     }
                 }
                 clients::Update::WeChat(id, session) if self.opening == Some(id) => {
                     if let Some(pid) = session.process_id() {
-                        self.activation = Some(Activation::new(id, pid, None, now));
+                        self.expect_activation(id, pid, None, now);
                     } else {
                         // The tray shows all sessions for the user to choose.
                         self.opening = None;
@@ -324,7 +399,7 @@ impl Notifications {
                         clients::open_tray(n.app.client, n.window.map(|(_, pid)| pid))
                     });
                     if let Some(pid) = tray {
-                        self.activation = Some(Activation::new(id, pid, None, now));
+                        self.expect_activation(id, pid, None, now);
                     } else {
                         self.finish_open(ctx, id, Some("Could not open the app. Try again."), out);
                     }
@@ -518,45 +593,19 @@ impl Module for Notifications {
     }
 
     fn activities(&self, ctx: &Context<'_>) -> Vec<Activity> {
-        if !ctx.enabled {
+        let Some(unread) = self.unread_summary(ctx) else {
             return Vec::new();
-        }
-        if self.inbox.unread() == 0 {
-            return Vec::new();
-        }
-        // 任务栏闪烁只说明应用希望获得关注，不能把闪烁次数伪装成聊天的未读消息数。
-        let count = self
-            .inbox
-            .items
-            .iter()
-            .filter(|m| m.stamp.is_some() && m.unread && !m.filtered)
-            .count() as u32;
-        if let Some(entry) = self
-            .inbox
-            .preview()
-            .filter(|_| !ctx.quiet && ctx.visible && !ctx.typing)
-        {
-            // 活动标题还用于工具列表和读屏。消息正文只能通过受权限和预览方式约束的胶囊展示。
-            return vec![Activity::new(
-                Page::Notifications,
-                60,
-                format!("{} · {}", entry.app.name, t("New notification")),
-                count,
-            )];
-        }
-        let label = if count > 0 {
-            fill("{} unread notifications", &count.to_string())
-        } else {
-            let source = self
-                .inbox
-                .items
-                .iter()
-                .find(|m| m.unread && !m.filtered)
-                .map(|n| n.app.name.as_str())
-                .unwrap_or_default();
-            format!("{} · {}", source, t("New notification"))
         };
-        vec![Activity::new(Page::Notifications, 10, label, count)]
+        // 工具栏和读屏沿用与胶囊相同的计数，活动标题不带任何正文。
+        let previewing = !ctx.quiet && ctx.visible && !ctx.typing
+            && self.inbox.preview().is_some_and(|item| u64::from(item.id) == unread.id);
+        let label = if previewing || unread.count == 0 {
+            format!("{} · {}", unread.app, t("New notification"))
+        } else {
+            let suffix = if unread.unknown { "+" } else { "" };
+            fill("{} unread notifications", &format!("{}{suffix}", unread.count))
+        };
+        vec![Activity::new(Page::Notifications, if previewing { 60 } else { 10 }, label, unread.count)]
     }
 
     fn rows(&self, ctx: &Context<'_>, _page: Page) -> Vec<Row> {
@@ -578,10 +627,15 @@ impl Module for Notifications {
         if !self.shell_active {
             return;
         }
-        if code == clients::DESTROY {
-            self.inbox.window_destroyed(hwnd);
-        } else if let Some(bridge) = &self.clients {
-            bridge.event(code, hwnd);
+        match code {
+            clients::DESTROY => self.inbox.window_destroyed(hwnd),
+            clients::ACTIVATE | clients::ACTIVATE_FULL => self.observe_foreground(),
+            clients::FLASH => {
+                if let Some(bridge) = &self.clients {
+                    bridge.flash(hwnd);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -589,13 +643,10 @@ impl Module for Notifications {
         if page != Page::Notifications {
             return;
         }
-        self.leave_chat();
-        self.screen = Screen::List;
-        self.group = None;
-        self.search.clear();
-        self.app_search.clear();
-        self.draft = None;
-        self.previous = None;
+        self.reset_list();
+        if let Some(filter) = self.previous_filter.take() {
+            self.filter = filter;
+        }
         // The tray can close the reader before its callback is dispatched.
         if self.activation.is_none() {
             self.opening = None;
@@ -657,6 +708,174 @@ mod tests {
             source.inbox.push(sample(1), &source.policy, Instant::now(), false);
             source
         }
+
+        /// 离屏验收只使用合成数据，模拟两条可计数的 QQ 通知和最新一次微信闪烁。
+        pub(in crate::island) fn unread_fixture(settings: &serde_json::Value) -> Self {
+            let mut source = Self {
+                access: Access::Allowed,
+                policy: Policy::read(&context(settings)),
+                ..Self::default()
+            };
+            let now = Instant::now();
+            let created = inbox::windows_time_now();
+            let qq = App::from_id("QQ", "QQ").unwrap();
+            for (id, body) in [(1, "项目进度已更新"), (2, "下午三点讨论方案")] {
+                let stamp = Stamp { id, created: created - i64::from(3 - id) * 600_000_000 };
+                let notice = Notice::from_toast(qq.clone(), stamp, &["项目组".into(), body.into()]);
+                source.inbox.push(notice, &source.policy, now, true);
+            }
+            let flash = Notice::from_shell_event(Client::WeChat, 0, 0, created, now);
+            source.inbox.push(flash, &source.policy, now, true);
+            source
+        }
+    }
+
+    #[test]
+    fn unread_summary_survives_timeout_and_selects_by_creation_time() {
+        let settings = json!({"notifications":true, "notice_connected":true, "messages":true});
+        let ctx = context(&settings);
+        let now = Instant::now();
+        let mut notices = Notifications::preview_fixture(&settings);
+        let mut newest = sample(9);
+        newest.app = App::from_id("newest.app", "Newest app").unwrap();
+        let newest_id = newest.id;
+        notices.inbox.push(newest, &notices.policy, now, false);
+        // 新到批次可能比前一批更旧，且时间只相差几个 Windows 时间刻度。
+        let older = sample(2);
+        let older_id = older.id;
+        notices.inbox.push(older, &notices.policy, now, false);
+        assert!(notices.inbox.expire(now + Duration::from_secs(31), false));
+        let summary = notices.unread_summary(&ctx).unwrap();
+        assert_eq!(summary.id, u64::from(newest_id));
+        assert_eq!(summary.app_id, "newest.app");
+        assert_eq!((summary.count, summary.unknown), (3, false));
+        assert!(!format!("{summary:?}").contains("Private"));
+        notices.inbox.mark(newest_id);
+        let remaining = notices.unread_summary(&ctx).unwrap();
+        assert_eq!(remaining.id, u64::from(older_id));
+        assert_eq!(remaining.count, 2);
+        notices.inbox.dismiss(older_id);
+        assert_eq!(notices.unread_summary(&ctx).unwrap().count, 1);
+        let revoked = json!({"notifications":true, "notice_connected":false});
+        assert!(notices.unread_summary(&context(&revoked)).is_none());
+    }
+
+    #[test]
+    fn mixed_unread_count_becomes_exact_when_the_matching_toast_arrives() {
+        let settings = json!({
+            "notifications":true, "notice_connected":true, "wechat":true,
+            "notice_rules":{"wechat":{"receive":true}}
+        });
+        let ctx = context(&settings);
+        let now = Instant::now();
+        let mut notices = Notifications::preview_fixture(&settings);
+        notices.inbox.push(sample(2), &notices.policy, now, true);
+        let mut toast = sample(3);
+        toast.app = App::from_id("wechat", "WeChat").unwrap();
+        let flash = Notice::from_shell_event(Client::WeChat, 41, 12, toast.created + 1, now);
+        let id = flash.id;
+        notices.inbox.push(flash.clone(), &notices.policy, now, true);
+        notices.inbox.push(flash, &notices.policy, now, true);
+        let mixed = notices.unread_summary(&ctx).unwrap();
+        assert_eq!(mixed.kind, BannerKind::WeChat);
+        assert_eq!(mixed.window, Some((41, 12)));
+        assert_eq!((mixed.count, mixed.unknown), (2, true));
+        notices.inbox.push(toast.clone(), &notices.policy, now, true);
+        notices.inbox.push(toast, &notices.policy, now, true);
+        let exact = notices.unread_summary(&ctx).unwrap();
+        assert_eq!((exact.count, exact.unknown), (3, false));
+        assert_eq!(exact.id, u64::from(id));
+        assert!(notices.inbox.by_id(id).unwrap().body.is_empty());
+        assert_eq!(notices.inbox.items.len(), 3);
+    }
+
+    #[test]
+    fn unknown_only_and_filtered_notices_do_not_invent_a_count() {
+        let settings = json!({
+            "notifications":true, "notice_connected":true, "messages":true, "wechat":true,
+            "notice_rules":{"test.app":{"mute":"private"}}
+        });
+        let ctx = context(&settings);
+        let mut notices = Notifications::preview_fixture(&settings);
+        assert!(notices.unread_summary(&ctx).is_none());
+        let flash = Notice::from_flash(Client::WeChat, 21, 40, 1);
+        let id = flash.id;
+        notices.inbox.push(flash, &notices.policy, Instant::now(), true);
+        let summary = notices.unread_summary(&ctx).unwrap();
+        assert_eq!((summary.count, summary.unknown), (0, true));
+        notices.inbox.mark(id);
+        assert!(notices.unread_summary(&ctx).is_none());
+    }
+
+    #[test]
+    fn opening_unread_drops_pending_previews_and_restores_the_tools_filter_on_exit() {
+        let settings = json!({"notifications":true, "notice_connected":true});
+        let ctx = context(&settings);
+        let now = Instant::now();
+        let mut notices = Notifications::preview_fixture(&settings);
+        notices.inbox.hover(true, now);
+        notices.inbox.push(sample(2), &notices.policy, now, false);
+        notices.screen = Screen::Settings;
+        notices.filter = Filter::Muted;
+        notices.group = Some("another.app".into());
+        notices.search = "old search".into();
+        notices.open_unread();
+        assert_eq!(notices.screen, Screen::List);
+        assert!(notices.filter == Filter::Unread);
+        assert!(notices.group.is_none() && notices.search.is_empty());
+        assert!(notices.inbox.preview().is_none());
+        notices.open_unread();
+        notices.leaving(Page::Notifications);
+        assert!(notices.filter == Filter::Muted);
+        assert_eq!(notices.unread_summary(&ctx).unwrap().count, 2);
+        assert!(notices.inbox.preview().is_none());
+    }
+
+    #[test]
+    fn delayed_island_activation_preserves_other_notices_until_a_manual_switch() {
+        let settings = json!({"notifications":true, "notice_connected":true});
+        let ctx = context(&settings);
+        let mut notices = Notifications::preview_fixture(&settings);
+        let clicked = sample(2);
+        let id = clicked.id;
+        let now = Instant::now();
+        notices.focus.begin(&clicked, now);
+        notices.inbox.push(clicked, &notices.policy, now, false);
+        notices.opening = Some(id);
+        notices.expect_activation(id, 9, Some(88), now);
+        notices.finish_open(&ctx, id, None, &mut vec![]);
+        let event = |seconds| focus::Source::for_test(
+            Client::Other, 9, Some("TEST.APP"), now + Duration::from_secs(seconds),
+        );
+        notices.seen(event(1));
+        assert!(!notices.inbox.by_id(id).unwrap().unread);
+        assert_eq!(notices.inbox.unread(), 1);
+        notices.seen(focus::Source::for_test(
+            Client::Other, 10, None, now + Duration::from_millis(1500),
+        ));
+        notices.seen(event(2));
+        assert!(notices.unread_summary(&ctx).is_none());
+    }
+
+    #[test]
+    fn manual_foreground_only_marks_earlier_notices_from_the_matched_app() {
+        let settings = json!({"notifications":true, "notice_connected":true});
+        let ctx = context(&settings);
+        let mut notices = Notifications::preview_fixture(&settings);
+        let mut another = sample(2);
+        another.app = App::from_id("another.app", "Test app").unwrap();
+        let other_id = another.id;
+        let mut later = sample(3);
+        let now = Instant::now();
+        later.received = now + Duration::from_millis(1);
+        let later_id = later.id;
+        notices.inbox.items.extend([another, later]);
+        notices.seen(focus::Source::for_test(Client::Other, 12, None, now));
+        assert_eq!(notices.inbox.unread(), 3);
+        notices.seen(focus::Source::for_test(Client::Other, 12, Some("TEST.APP"), now));
+        assert_eq!(notices.unread_summary(&ctx).unwrap().count, 2);
+        assert!(notices.inbox.by_id(other_id).unwrap().unread);
+        assert!(notices.inbox.by_id(later_id).unwrap().unread);
     }
 
     #[test]
@@ -673,7 +892,7 @@ mod tests {
     }
 
     #[test]
-    fn focusing_one_account_only_resolves_its_own_flashes() {
+    fn focusing_one_account_resolves_its_flashes_and_bound_toasts_only() {
         let mut notices = Notifications::default();
         let mut toast = sample(1);
         toast.app = App::from_id("Tencent.WeChat", "WeChat").unwrap();
@@ -683,10 +902,10 @@ mod tests {
             Notice::from_flash(Client::WeChat, 32, 11, 2),
             toast,
         ]);
-        notices.seen(Client::WeChat, 10);
+        notices.seen(focus::Source::for_test(Client::WeChat, 10, None, Instant::now()));
         assert!(!notices.inbox.items[0].unread);
         assert!(notices.inbox.items[1].unread);
-        assert!(notices.inbox.items[2].unread);
+        assert!(!notices.inbox.items[2].unread);
     }
 
     #[test]

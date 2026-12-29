@@ -248,7 +248,11 @@ impl Notifications {
         let Some(launch) = self.authorize_chat(ctx, token) else {
             return vec![];
         };
+        let id = launch.target.id;
         if self.client(ctx).is_some_and(|worker| worker.open_chat(launch)) {
+            if let Some(notice) = self.inbox.by_id(id) {
+                self.focus.begin(notice, std::time::Instant::now());
+            }
             vec![Effect::Refresh]
         } else {
             self.finish_chat(ctx, token, Outcome::Failed)
@@ -267,6 +271,9 @@ impl Notifications {
             return vec![];
         };
         let id = intent.target.id;
+        if result != Outcome::Opened {
+            self.focus.cancel(id);
+        }
         if self.chat_target(ctx, id).as_ref() != Some(&intent.target) {
             return vec![Effect::Refresh];
         }
@@ -354,6 +361,8 @@ mod tests {
             .unwrap();
         notices.handle(ctx, Action::Click(open));
         assert_eq!(notices.screen, Screen::Reader(id));
+        assert!(!notices.inbox.by_id(id).unwrap().unread);
+        assert!(notices.telegram.is_none() && notices.clients.is_none());
         (notices, id)
     }
 
@@ -363,7 +372,7 @@ mod tests {
             panic!()
         };
         assert!(message.contains("@Test_42") && !message.contains("@BodyOnly"));
-        assert!(notices.inbox.by_id(id).unwrap().unread);
+        assert!(!notices.inbox.by_id(id).unwrap().unread);
         assert!(notices.clients.is_none());
         *token
     }
@@ -446,7 +455,7 @@ mod tests {
             }
             assert!(notices.authorize_chat(&context(&denied), token).is_none());
             assert!(notices.authorize_chat(&ctx, token).is_none());
-            assert!(notices.inbox.by_id(id).unwrap().unread);
+            assert!(!notices.inbox.by_id(id).unwrap().unread);
         }
         let (mut notices, id) = reader(&ctx, "@Test_42");
         let token = propose(&mut notices, &ctx, id);
@@ -455,11 +464,11 @@ mod tests {
         let token = propose(&mut notices, &ctx, id);
         notices.leaving(Page::Notifications);
         assert!(notices.authorize_chat(&ctx, token).is_none());
-        assert!(notices.inbox.by_id(id).unwrap().unread);
+        assert!(!notices.inbox.by_id(id).unwrap().unread);
     }
 
     #[test]
-    fn stale_or_cancelled_jobs_cannot_launch_and_failed_shell_keeps_the_notice_unread() {
+    fn stale_cancelled_or_failed_handoffs_do_not_reopen_a_read_notice() {
         let settings = approved();
         let ctx = context(&settings);
         for result in [Outcome::Stale, Outcome::Cancelled, Outcome::Failed] {
@@ -486,26 +495,26 @@ mod tests {
             assert_eq!(checked, result);
             let effects = notices.finish_chat(&ctx, token, checked);
             assert!(!effects.iter().any(|e| matches!(e, Effect::Close)));
-            assert!(notices.inbox.by_id(id).unwrap().unread);
+            assert!(!notices.inbox.by_id(id).unwrap().unread);
         }
     }
 
     #[test]
-    fn a_successful_confirmed_handoff_marks_only_the_matching_local_notification() {
+    fn opening_a_public_chat_after_reading_one_notice_leaves_the_other_unread() {
         let settings = approved();
         let ctx = context(&settings);
         let (mut notices, id) = reader(&ctx, "@Test_42");
         notices
             .inbox
             .push(item(2, "@Other_42"), &notices.policy, Instant::now(), true);
-        assert_eq!(notices.inbox.unread(), 2);
+        assert_eq!(notices.inbox.unread(), 1);
         let token = propose(&mut notices, &ctx, id);
         let launch = notices.authorize_chat(&ctx, token).unwrap();
         assert!(notices.authorize_chat(&ctx, token).is_none());
         let result = launch.attempt(|_| true, |uri| uri == "tg://resolve?domain=Test_42");
         assert_eq!(result, Outcome::Opened);
         assert!(notices.finish_chat(&ctx, token + 1, result).is_empty());
-        assert_eq!(notices.inbox.unread(), 2);
+        assert_eq!(notices.inbox.unread(), 1);
         // The external window may acquire focus before its result arrives.
         notices.leaving(Page::Notifications);
         assert!(!notices
